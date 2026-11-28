@@ -680,6 +680,20 @@ fn imported_pairs(
     result
 }
 
+/// Shortest sampled vertex-to-face distance in the imported contact search band.
+/// Return None when there is no admissible sample in the band.
+pub(crate) fn imported_contact_gap(
+    rest: &[Vec3],
+    points: &[Vec3],
+    chest: &[[usize; 3]],
+    limb: &[[usize; 3]],
+) -> Option<f32> {
+    imported_pairs(rest, points, chest, limb)
+        .iter()
+        .map(|pair| (pair.gap(points) + SoftContact::CLEARANCE).abs())
+        .min_by(f32::total_cmp)
+}
+
 fn face_projection(point: Vec3, [a, b, c]: [Vec3; 3]) -> Option<(Vec3, Vec3, f32)> {
     let ab = b - a;
     let ac = c - a;

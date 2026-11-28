@@ -79,45 +79,63 @@ fn edges_cross_face(edge_face: [Vec3; 3], face: [Vec3; 3]) -> bool {
                 .is_some_and(|(t, _)| t > 1e-5 && t < length - 1e-5)
     })
 }
-fn separation_axis(limb: [Vec3; 3], chest: [Vec3; 3]) -> Option<(Vec3, f32)> {
-    let [a, b, c] = limb;
-    let arm_normal = (b - a).cross(c - a).normalize_or_zero();
-    let [x, y, z] = chest;
-    let Some(inward) = (z - x).cross(y - x).try_normalize() else {
-        return None;
+fn edge_face_depth(edges: [Vec3; 3], face: [Vec3; 3]) -> f32 {
+    let [a, b, c] = face;
+    let Some(outward) = (b - a).cross(c - a).try_normalize() else {
+        return 0.0;
     };
-    if arm_normal == Vec3::ZERO {
-        return None;
-    }
-    // Choose the least separating translation among outward-facing face axes.
-    let preferred = (inward + arm_normal * 0.35).normalize_or(inward);
-    let mut axis = preferred;
-    let mut overlap = f32::INFINITY;
-    for candidate in [preferred, inward, arm_normal] {
-        if candidate.dot(preferred) < 0.5 {
+    let mut depth = 0.0_f32;
+    for i in 0..3 {
+        let p = edges[i];
+        let q = edges[(i + 1) % 3];
+        let signed = [(p - a).dot(outward), (q - a).dot(outward)];
+        if signed[0].min(signed[1]) >= 0.0 || signed[0].max(signed[1]) <= 0.0 {
             continue;
         }
-        let arm_limit = [a, b, c]
-            .into_iter()
-            .map(|p| p.dot(candidate))
-            .fold(f32::NEG_INFINITY, f32::max);
-        let chest_limit = chest
-            .iter()
-            .map(|p| p.dot(candidate))
-            .fold(f32::INFINITY, f32::min);
-        let distance = (arm_limit - chest_limit).max(0.0);
-        if distance < overlap {
-            axis = candidate;
-            overlap = distance;
+        let edge = q - p;
+        let length = edge.length();
+        if length > 1e-6
+            && crate::physics::ray_triangle(p, edge / length, a, b, c)
+                .is_some_and(|(t, _)| t > 1e-5 && t < length - 1e-5)
+        {
+            depth = depth.max(-signed[0].min(signed[1]));
         }
     }
-    overlap.is_finite().then_some((axis, overlap))
+    depth
+}
+
+fn separation_axis(limb: [Vec3; 3], chest: [Vec3; 3]) -> Option<(Vec3, f32)> {
+    let normal = |[a, b, c]: [Vec3; 3]| (b - a).cross(c - a).try_normalize();
+    let arm_out = normal(limb)?;
+    let chest_in = -normal(chest)?;
+    // KTF-INVARIANT KTF-001: use wound surface normals to choose the exit side.
+    // An unsigned minimum translation can push the arm through the chest.
+    let direction = (arm_out + chest_in).try_normalize().unwrap_or(chest_in);
+    [chest_in, arm_out, direction]
+        .into_iter()
+        .filter(|axis| axis.dot(direction) > 0.0)
+        .map(|axis| {
+            let origin = chest[0];
+            let arm_front = limb
+                .map(|p| (p - origin).dot(axis))
+                .into_iter()
+                .fold(f32::NEG_INFINITY, f32::max);
+            let chest_back = chest
+                .map(|p| (p - origin).dot(axis))
+                .into_iter()
+                .fold(f32::INFINITY, f32::min);
+            (axis, (arm_front - chest_back).max(0.0))
+        })
+        .filter(|(_, depth)| depth.is_finite())
+        .min_by(|(_, a), (_, b)| a.total_cmp(b))
 }
 
 #[derive(Clone, Copy, Default)]
 struct ContactQuality {
     crossings: usize,
     overlap: f32,
+    signed_depth: f32,
+    surface_gap: Option<f32>,
     strain_excess: f32,
 }
 
@@ -140,6 +158,7 @@ struct BodyContact {
 
     chest_faces: Vec<[usize; 3]>,
     contact_edges: Vec<[usize; 2]>,
+    contact_mobility: Vec<f32>,
     contact_quality: std::cell::Cell<ContactQuality>,
     contact_neighbors: Vec<Vec<(usize, f32)>>,
     relax_chest: bool,
@@ -177,7 +196,7 @@ impl BodyContact {
             n.sort_unstable();
             n.dedup();
         }
-        let receivers = soft
+        let receivers: Vec<(usize, f32)> = soft
             .into_iter()
             .enumerate()
             .filter(|(_, w)| *w > 0.01)
@@ -243,12 +262,20 @@ impl BodyContact {
                     .collect()
             })
             .collect();
+        let mut contact_mobility: Vec<_> = leg
+            .iter()
+            .map(|&limb| if limb { 0.34 } else { 0.12 })
+            .collect();
+        for &(i, soft) in &receivers {
+            contact_mobility[i] = 0.12 + 0.88 * soft.clamp(0.0, 1.0);
+        }
         Self {
             chest_pressure: 1.0,
             repulsion: 0.2,
 
             chest_faces,
             contact_edges: contact_edges.into_iter().collect(),
+            contact_mobility,
             contact_quality: std::cell::Cell::new(ContactQuality::default()),
             contact_neighbors,
             relax_chest: true,
@@ -382,8 +409,13 @@ impl BodyContact {
                 })
             };
             if let Some((tri, bary, axis)) = hit.filter(|_| depth > 0.0 && influence > 0.0) {
-                // Split the shared displacement 3:1 at full mask weight.
-                let arm_depth = 0.25 * depth * influence;
+                let arm_mobility = tri
+                    .into_iter()
+                    .zip(bary.to_array())
+                    .map(|(vertex, weight)| self.contact_mobility[vertex] * weight * weight)
+                    .sum::<f32>()
+                    * influence;
+                let arm_depth = depth * arm_mobility / (arm_mobility + self.contact_mobility[i]);
                 depths[i] -= arm_depth;
                 chest_directions[i] = dir.lerp(axis, influence).normalize_or(dir);
                 for (v, w) in tri.into_iter().zip(bary.to_array()) {
@@ -570,8 +602,18 @@ impl BodyContact {
                             let chest = self.chest_faces[index];
                             let other =
                                 chest.map(|v| surface.rest[v]).into_iter().sum::<Vec3>() / 3.0;
-                            // Exclude the anatomical transition between the arm and torso.
-                            if other.distance_squared(rest_center) < 0.055_f32.powi(2) {
+                            // KTF-BUG KTF-001: rest proximity alone does not imply adjacency.
+                            if other.distance_squared(rest_center) < 0.055_f32.powi(2)
+                                && limb.iter().any(|&a| {
+                                    chest.iter().any(|&b| {
+                                        a == b
+                                            || self
+                                                .contact_edges
+                                                .binary_search(&[a.min(b), a.max(b)])
+                                                .is_ok()
+                                    })
+                                })
+                            {
                                 continue;
                             }
                             let b = chest.map(|v| points[v]);
@@ -590,6 +632,12 @@ impl BodyContact {
     fn contact_quality(&self, surface: &Surface, base: &[Vec3], points: &[Vec3]) -> ContactQuality {
         let mut quality = ContactQuality::default();
         self.crossings(surface, points, |limb, chest| {
+            let arm = limb.map(|i| points[i]);
+            let chest_points = chest.map(|i| points[i]);
+            quality.signed_depth = quality
+                .signed_depth
+                .max(edge_face_depth(arm, chest_points))
+                .max(edge_face_depth(chest_points, arm));
             quality.crossings += 1;
             if let Some((_, overlap)) =
                 separation_axis(limb.map(|i| points[i]), chest.map(|i| points[i]))
@@ -620,10 +668,10 @@ impl BodyContact {
             &self.triangles,
             self.repulsion,
         );
-        self.separate_remaining_intersections(surface, points, 64);
+        self.separate_remaining_intersections(surface, &original, points, 64);
         if self.crossings(surface, points, |_, _| true) {
             let mut retry = original.clone();
-            self.separate_remaining_intersections(surface, &mut retry, 128);
+            self.separate_remaining_intersections(surface, &original, &mut retry, 128);
             if self.contact_quality(surface, &original, &retry).key()
                 < self.contact_quality(surface, &original, points).key()
             {
@@ -654,16 +702,30 @@ impl BodyContact {
                 }
             }
         }
-        self.contact_quality.set(if quality.crossings == 0 {
+        let mut final_quality = if quality.crossings == 0 {
             self.contact_quality(surface, &original, points)
         } else {
             quality
-        });
+        };
+        // A transverse triangle intersection has zero surface distance. For
+        // separated surfaces measure the local gap only within the query band.
+        final_quality.surface_gap = if final_quality.crossings > 0 {
+            Some(0.0)
+        } else {
+            crate::tissue_solver::imported_contact_gap(
+                &surface.rest,
+                points,
+                &self.chest_faces,
+                &self.triangles,
+            )
+        };
+        self.contact_quality.set(final_quality);
     }
 
     fn separate_remaining_intersections(
         &self,
         surface: &Surface,
+        support: &[Vec3],
         points: &mut [Vec3],
         iterations: usize,
     ) {
@@ -677,7 +739,13 @@ impl BodyContact {
         let limits: Vec<_> = self
             .contact_edges
             .iter()
-            .map(|&[a, b]| base[a].distance(base[b]) * 1.45 + 0.001)
+            .map(|&[a, b]| {
+                support[a]
+                    .distance(support[b])
+                    .max(surface.rest[a].distance(surface.rest[b]))
+                    * 1.45
+                    + 0.001
+            })
             .collect();
         let mut spread = correction.clone();
         let mut next = correction.clone();
@@ -694,9 +762,20 @@ impl BodyContact {
                 };
                 quality.overlap = quality.overlap.max(overlap);
                 let depth = overlap.min(0.045 * self.repulsion);
+                // Effective inverse mass of a uniform translation of each face.
+                let mass = |face: [usize; 3]| {
+                    face.map(|i| self.contact_mobility[i])
+                        .into_iter()
+                        .sum::<f32>()
+                };
+                let chest_mass = mass(chest);
+                let limb_mass = mass(limb);
                 for (face, delta) in [
-                    (chest, axis * (depth * 0.75)),
-                    (limb, -axis * (depth * 0.25)),
+                    (
+                        chest,
+                        axis * (depth * chest_mass / (chest_mass + limb_mass)),
+                    ),
+                    (limb, -axis * (depth * limb_mass / (chest_mass + limb_mass))),
                 ] {
                     for i in face {
                         if correction[i].length_squared() < delta.length_squared() {
@@ -762,9 +841,10 @@ impl BodyContact {
                 if length <= limit {
                     continue;
                 }
-                let delta = edge * ((length - limit) * 0.5 / length);
-                points[a] += delta;
-                points[b] -= delta;
+                let (wa, wb) = (self.contact_mobility[a], self.contact_mobility[b]);
+                let delta = edge * ((length - limit) / ((wa + wb) * length));
+                points[a] += wa * delta;
+                points[b] -= wb * delta;
                 changed = true;
             }
             if !changed {
@@ -1733,6 +1813,20 @@ mod tests {
     use crate::motion::JointRole;
 
     #[test]
+    fn crossing_depth_uses_the_wound_face_and_rejects_outside_plane_hits() {
+        let face = [Vec3::ZERO, Vec3::X, Vec3::Y];
+        let edges = [
+            Vec3::new(0.2, 0.2, -0.3),
+            Vec3::new(0.2, 0.2, 0.1),
+            Vec3::new(0.4, 0.2, 0.1),
+        ];
+        assert!((edge_face_depth(edges, face) - 0.3).abs() < 1e-6);
+        assert!((edge_face_depth(edges, [face[0], face[2], face[1]]) - 0.1).abs() < 1e-6);
+        assert_eq!(edge_face_depth(edges.map(|p| p + Vec3::X), face), 0.0);
+        assert_eq!(edge_face_depth(edges, [Vec3::ZERO; 3]), 0.0);
+    }
+
+    #[test]
     #[ignore = "requires KTF_CONTACT_MODEL"]
     fn hard_arm_contact_keeps_the_final_mesh_separated() {
         let path = std::path::PathBuf::from(std::env::var_os("KTF_CONTACT_MODEL").unwrap())
@@ -1840,8 +1934,9 @@ mod tests {
                 })
                 .fold(1.0_f32, f32::max);
             println!(
-                "KTF-001 Z={z}: edge ratio {ratio:.3}, crossings {}, separation estimate {:.5}, stretch excess {:.5}, time {elapsed:?}",
-                model.leg_contact.contact_quality.get().crossings, model.leg_contact.contact_quality.get().overlap, model.leg_contact.contact_quality.get().strain_excess
+                "KTF-001 Z={z}: edge ratio {ratio:.3}, crossings {}, separation estimate {:.5}, signed depth {:.5}, surface gap {:?}, stretch excess {:.5}, time {elapsed:?}",
+                model.leg_contact.contact_quality.get().crossings, model.leg_contact.contact_quality.get().overlap,
+                model.leg_contact.contact_quality.get().signed_depth, model.leg_contact.contact_quality.get().surface_gap, model.leg_contact.contact_quality.get().strain_excess
             );
             assert!(points.iter().all(|p| p.is_finite()));
             if z == -120.0 {
