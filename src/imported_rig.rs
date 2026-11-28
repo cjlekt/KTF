@@ -1131,21 +1131,37 @@ impl ImportedRig {
             let arm = upper_bind * rotation * upper_bind.conjugate() * rest_arm;
             let elevation =
                 arm.dot(up).clamp(-1., 1.).asin() - rest_arm.dot(up).clamp(-1., 1.).asin();
-            if elevation <= 0.0 {
-                continue;
-            }
+            // Bring the shoulder girdle around the chest when reaching forward.
+            // Compute the share in the torso frame so either arm can cross midline.
             let clav_axis = map.rest_points[upper] - map.rest_points[clav];
-            let Some(axis) = clav_axis.cross(up).try_normalize() else {
+            let Some(outward) = (clav_axis - up * clav_axis.dot(up)).try_normalize() else {
                 continue;
             };
-            let swing = Quat::from_axis_angle(axis, (0.34 * elevation).min(0.50));
+            let front = map.basis * Vec3::Z;
+            let horizontal = arm - up * arm.dot(up);
+            let reach = horizontal.dot(front).max(0.0);
+            let sweep = reach.atan2(horizontal.dot(outward)).clamp(0.0, 2.1);
+            let local_axis = upper_bind.conjugate() * rest_arm;
+            let axial_drive = angles.dot(local_axis).abs().min(1.0);
+            let protraction = 0.12 * sweep * (reach * 4.0).clamp(0.0, 1.0) * axial_drive;
+            if elevation <= 0.0 && protraction <= 0.0 {
+                continue;
+            }
+            let yaw =
+                Quat::from_axis_angle(up, outward.cross(front).dot(up).signum() * protraction);
+            let axis = (yaw * clav_axis).cross(up).normalize_or_zero();
+            let swing = Quat::from_scaled_axis(axis * (0.34 * elevation).clamp(0.0, 0.50)) * yaw;
+            // Keep the reach target when the clavicle moves the shoulder socket.
+            let upper_length = map.rest_points[elbow].distance(map.rest_points[upper]);
+            let elbow_vector = arm * upper_length + clav_axis - swing * clav_axis;
+            let aim = Quat::from_rotation_arc(arm, elbow_vector.normalize_or(arm));
             let clav_bind = map.rest_rotations[clav];
             let out = result.get_or_insert_with(|| requested.to_vec());
             for (id, q) in [
                 (clav, clav_bind.conjugate() * swing * clav_bind),
                 (
                     upper,
-                    upper_bind.conjugate() * swing.conjugate() * upper_bind * rotation,
+                    upper_bind.conjugate() * swing.conjugate() * aim * upper_bind * rotation,
                 ),
             ] {
                 let (x, y, z) = q.normalize().to_euler(EulerRot::XYZ);

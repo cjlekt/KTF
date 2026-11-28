@@ -1662,6 +1662,25 @@ mod tests {
         assert!(!model.leg_contact.crosses_chest(&model.surface, &corrected));
         assert_eq!(model.posed_body(), corrected);
 
+        // Bring the upper arm across the chest after setting its axial rotation.
+        for z in [0.0, -60.0, -90.0, -105.0, -115.0, -120.0, -125.0, -120.0] {
+            model.offsets[shoulder] = Vec3::new(0.0, -80.0, z);
+            let p = model.posed_body();
+            let mut worst = 0.0_f32;
+            for face in model.surface.faces() {
+                for (&a, &b) in face.iter().zip(face.iter().cycle().skip(1)) {
+                    let len = model.surface.rest[a].distance(model.surface.rest[b]);
+                    if len > 0.008 {
+                        worst = worst.max(p[a].distance(p[b]) / len);
+                    }
+                }
+            }
+            let crossing = model.leg_contact.crosses_chest(&model.surface, &p);
+            println!("approach Z={z}: edge ratio {worst:.3}, crossing {crossing}");
+            if z == -120.0 {
+                assert!(worst < 3.5 && !crossing, "elbow-to-chest pose");
+            }
+        }
         let (dense_rig, dense) =
             ImportedRig::load(&path.with_file_name("жт скелет KTF Detail.glb")).unwrap();
         model.arms = arm_joints(&dense_rig);
