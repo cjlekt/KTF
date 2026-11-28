@@ -685,14 +685,14 @@ fn face_projection(point: Vec3, [a, b, c]: [Vec3; 3]) -> Option<(Vec3, Vec3, f32
     let ac = c - a;
     let cross = ab.cross(ac);
     let area = cross.length_squared();
-    if area <= 1e-12 {
+    if !area.is_finite() || area <= 1e-12 {
         return None;
     }
     let d = point - a;
     let v = d.cross(ac).dot(cross) / area;
     let w = ab.cross(d).dot(cross) / area;
     let bary = Vec3::new(1.0 - v - w, v, w);
-    if bary.min_element() < -1e-5 {
+    if !bary.is_finite() || bary.min_element() < -1e-5 {
         return None;
     }
     let bary = bary.max(Vec3::ZERO);
@@ -845,7 +845,7 @@ fn step(
     }
     let mut volume_lambda = vec![0.0; profile.tetrahedra.len()];
     let mut edge_lambda = vec![0.0; profile.edges.len()];
-    let soft_contacts = profile.skin.as_ref().map_or_else(Vec::new, |skin| {
+    let mut soft_contacts = profile.skin.as_ref().map_or_else(Vec::new, |skin| {
         let mut contacts = detect_shell_contacts(skin, &x);
         contacts.extend(detect_swept_contacts(skin, &state.positions, &x, &contacts));
         contacts.extend(detect_edge_contacts(skin, &state.positions, &x));
@@ -859,7 +859,8 @@ fn step(
             vec![0.0; skin.bending.len()],
         )
     });
-    for _ in 0..cfg.iterations {
+    let predicted = profile.skin.as_ref().map(|_| x.clone());
+    for iteration in 0..cfg.iterations {
         for (tet, lambda) in profile.tetrahedra.iter().zip(&mut volume_lambda) {
             let (v, g) = volume(tet.nodes.map(|i| x[i]));
             project(
@@ -919,6 +920,30 @@ fn step(
                         alpha / dt2,
                         multiplier,
                     );
+                }
+            }
+        }
+        // KTF-DESIGN KTF-009: one bounded refresh catches contacts created by
+        // volume or membrane projection. Keep existing swept contacts and their multipliers.
+        if iteration == cfg.iterations / 2 {
+            if let Some((skin, predicted)) = profile.skin.as_ref().zip(predicted.as_ref()) {
+                if x.iter()
+                    .zip(predicted)
+                    .any(|(a, b)| a.distance_squared(*b) > SoftContact::CLEARANCE.powi(2))
+                {
+                    let mut known: BTreeSet<_> =
+                        soft_contacts.iter().map(|pair| pair.nodes).collect();
+                    let swept = detect_swept_contacts(skin, predicted, &x, &soft_contacts);
+                    for pair in swept
+                        .into_iter()
+                        .chain(detect_shell_contacts(skin, &x))
+                        .chain(detect_edge_contacts(skin, predicted, &x))
+                    {
+                        if known.insert(pair.nodes) {
+                            soft_contacts.push(pair);
+                            soft_lambda.push(0.0);
+                        }
+                    }
                 }
             }
         }
