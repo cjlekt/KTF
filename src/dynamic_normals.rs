@@ -350,15 +350,12 @@ impl DynamicNormals {
     }
 
     pub fn restrict_animated_folds(&mut self, zones: &[f32]) {
-        for ((target, sample), &zone) in self.targets.iter_mut().zip(&mut self.samples).zip(zones) {
-            // Keep raw strain for measurements and microcell stretching. Limit the fold-driving field.
+        // KTF-BUG KTF-022: keep the filtered sample continuous when a bend band leaves
+        // a vertex. advance() relaxes the fold to its new target using material recovery.
+        for (target, &zone) in self.targets.iter_mut().zip(zones) {
             let scale = zone * 0.68;
             target.a *= scale;
             target.b *= Vec4::new(scale, scale, scale, 1.0);
-            if zone == 0.0 {
-                sample.a = Vec4::ZERO;
-                sample.b = Vec4::new(0.0, 0.0, 0.0, sample.b.w);
-            }
         }
     }
 
@@ -464,6 +461,14 @@ mod tests {
         }
         normals.restrict_animated_folds(&zones);
         assert_eq!(normals.targets[0].a, Vec4::ZERO);
+        assert_eq!(normals.samples[0].a, Vec4::splat(-0.20));
+        let material = Material::default();
+        let mask = vec![1.0; surface.rest.len()];
+        assert!(normals.advance(&material, &mask, 1.0 / 60.0));
+        assert!(normals.samples[0].a.x > -0.20 && normals.samples[0].a.x < 0.0);
+        for _ in 0..120 {
+            normals.advance(&material, &mask, 1.0 / 60.0);
+        }
         assert_eq!(normals.samples[0].a, Vec4::ZERO);
         assert!(normals.targets[1].a.x < -0.1);
         assert_eq!(normals.targets[0].b.w, 0.5);
