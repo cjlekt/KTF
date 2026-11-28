@@ -370,7 +370,7 @@ fn swept_vertex_face(
     cuts.sort_unstable_by(f32::total_cmp);
     for pair in cuts.windows(2) {
         let (mut lower, mut upper) = (pair[0], pair[1]);
-        if value(lower) <= 0.0 || value(upper) > 0.0 {
+        if value(lower) < 0.0 || value(upper) >= 0.0 {
             continue;
         }
         for _ in 0..22 {
@@ -492,6 +492,95 @@ fn detect_edge_contacts(skin: &SkinShell, start: &[Vec3], end: &[Vec3]) -> Vec<S
     }
     contacts
 }
+/// KTF-DESIGN KTF-024: CCD on the same contact patches as the imported solver.
+/// A swept grid only visits faces whose motion can overlap each vertex trajectory.
+pub(crate) fn solve_imported_sweep(
+    start: &[Vec3],
+    end: &mut [Vec3],
+    chest: &[[usize; 3]],
+    limb: &[[usize; 3]],
+    edges: &[[usize; 2]],
+    mobility: &[f32],
+) -> usize {
+    if start.len() != end.len() || start == end || chest.is_empty() || limb.is_empty() {
+        return 0;
+    }
+    let cell = |p: Vec3| (p / 0.20).floor().as_ivec3();
+    let mut contacts = Vec::new();
+    for (source, target) in [(chest, limb), (limb, chest)] {
+        let mut grid = std::collections::HashMap::<_, Vec<usize>>::new();
+        for (index, face) in target.iter().enumerate() {
+            let [lo, hi] = face.iter().fold(
+                [Vec3::splat(f32::INFINITY), Vec3::splat(f32::NEG_INFINITY)],
+                |[lo, hi], &i| [lo.min(start[i]).min(end[i]), hi.max(start[i]).max(end[i])],
+            );
+            let (lo, hi) = (cell(lo), cell(hi));
+            for x in lo.x..=hi.x {
+                for y in lo.y..=hi.y {
+                    for z in lo.z..=hi.z {
+                        grid.entry((x, y, z)).or_default().push(index);
+                    }
+                }
+            }
+        }
+        let vertices: BTreeSet<_> = source.iter().flatten().copied().collect();
+        let mut visited = vec![usize::MAX; target.len()];
+        for vertex in vertices {
+            let lo = cell(start[vertex].min(end[vertex]));
+            let hi = cell(start[vertex].max(end[vertex]));
+            let mut earliest: Option<(f32, SoftContact)> = None;
+            for x in lo.x..=hi.x {
+                for y in lo.y..=hi.y {
+                    for z in lo.z..=hi.z {
+                        let Some(indices) = grid.get(&(x, y, z)) else {
+                            continue;
+                        };
+                        for &index in indices {
+                            if visited[index] == vertex {
+                                continue;
+                            }
+                            visited[index] = vertex;
+                            let face = target[index];
+                            if face.into_iter().any(|i| {
+                                i == vertex
+                                    || edges.binary_search(&[i.min(vertex), i.max(vertex)]).is_ok()
+                            }) {
+                                continue;
+                            }
+                            if let Some((time, pair)) = swept_vertex_face(vertex, face, start, end)
+                            {
+                                if pair.gap(end) + SoftContact::CLEARANCE < 0.0
+                                    && earliest.as_ref().is_none_or(|(first, _)| time < *first)
+                                {
+                                    earliest = Some((time, pair));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            contacts.extend(earliest.map(|(_, pair)| pair));
+        }
+    }
+    if contacts.is_empty() {
+        return 0;
+    }
+    let lengths: Vec<_> = edges
+        .iter()
+        .map(|&edge| (edge, end[edge[0]].distance(end[edge[1]])))
+        .collect();
+    let mut edge_lambda = vec![0.0; lengths.len()];
+    let mut contact_lambda = vec![0.0; contacts.len()];
+    for _ in 0..6 {
+        solve_lengths(end, mobility, &lengths, &mut edge_lambda, 0.65);
+        for (pair, lambda) in contacts.iter().zip(&mut contact_lambda) {
+            // Geometric contact has zero clearance. Only the normal is projected.
+            project_soft_contact(end, mobility, pair, lambda, 0.0);
+        }
+    }
+    contact_lambda.iter().filter(|&&value| value > 0.0).count()
+}
+
 /// Local surface-only solve for imported assets. Distances use normalized KTF units.
 pub fn solve_imported_contact(
     rest: &[Vec3],
@@ -1462,6 +1551,48 @@ pub fn swept_contact_probe() -> Result<(f32, f32, f32), &'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn imported_sweep_removes_inward_motion_without_damping_slide() {
+        let start = [
+            Vec3::ZERO,
+            Vec3::X,
+            Vec3::Y,
+            Vec3::new(0.2, 0.2, 0.1),
+            Vec3::new(0.2, 0.3, 0.1),
+            Vec3::new(0.3, 0.2, 0.1),
+        ];
+        let mut predicted = start;
+        for p in &mut predicted[3..] {
+            *p += Vec3::new(0.15, 0.0, -0.3);
+        }
+        let requested = predicted;
+        let hits = solve_imported_sweep(
+            &start,
+            &mut predicted,
+            &[[0, 1, 2]],
+            &[[3, 4, 5]],
+            &[],
+            &[0., 0., 0., 1., 1., 1.],
+        );
+        assert_eq!(hits, 3);
+        for (actual, goal) in predicted[3..].iter().zip(&requested[3..]) {
+            assert!(actual.z.abs() < 1e-6);
+            assert_eq!((actual.x, actual.y), (goal.x, goal.y));
+        }
+    }
+
+    #[test]
+    fn imported_sweep_retains_contact_starting_on_the_plane() {
+        let start = [Vec3::ZERO, Vec3::X, Vec3::Y, Vec3::new(0.2, 0.2, 0.0)];
+        let mut end = start;
+        end[3] += Vec3::new(0.1, 0.0, -0.2);
+        let (time, pair) = swept_vertex_face(3, [0, 1, 2], &start, &end).unwrap();
+        assert!(time < 1e-6);
+        let mut lambda = 0.0;
+        project_soft_contact(&mut end, &[0., 0., 0., 1.], &pair, &mut lambda, 0.0);
+        assert!(end[3].z.abs() < 1e-6 && end[3].x > 0.29);
+    }
+
     #[test]
     fn imported_edge_search_finds_contact_between_long_edges() {
         let posed = vec![

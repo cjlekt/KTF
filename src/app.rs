@@ -40,6 +40,7 @@ struct MotionTest {
     cpu_ms: [f64; 5],
     rms: f32,
     peak: f32,
+    contact: Option<crate::model_view::BodyContact>,
 }
 
 impl Default for MotionTest {
@@ -64,6 +65,7 @@ impl Default for MotionTest {
             cpu_ms: [0.0; 5],
             rms: 0.0,
             peak: 0.0,
+            contact: None,
         }
     }
 }
@@ -113,6 +115,7 @@ impl MotionTest {
         if restarting {
             self.soft_tissue.reset();
             self.muscles = Default::default();
+            self.contact = None;
         }
         let start = std::time::Instant::now();
         let mut support = match self.source {
@@ -151,6 +154,12 @@ impl MotionTest {
         }
         self.cpu_ms[2] = start.elapsed().as_secs_f64() * 1000.0;
         let start = std::time::Instant::now();
+        if self.layers.skin {
+            let contact = self
+                .contact
+                .get_or_insert_with(|| crate::model_view::BodyContact::new(rig, &sim.surface));
+            contact.advance_imported(&sim.surface, &mut support, true);
+        }
         let valid = if restarting || !self.layers.skin {
             let valid = sim.set_imported_support(support);
             sim.reset();
@@ -185,6 +194,8 @@ struct ImportedActor {
     rig: ImportedRig,
     retarget: Retarget,
     test: MotionTest,
+    contact: Option<crate::model_view::BodyContact>,
+    previous_frame: Option<(Option<usize>, f32)>,
     manual_bend_zones: Vec<f32>,
     offsets: Vec<Vec3>,
     joint: Option<usize>,
@@ -201,6 +212,8 @@ impl ImportedActor {
             offsets: vec![Vec3::ZERO; rig.node_count()],
             retarget: rig.retarget(),
             test: MotionTest::default(),
+            contact: None,
+            previous_frame: None,
             manual_bend_zones: Vec::new(),
             rig,
             joint,
@@ -211,8 +224,19 @@ impl ImportedActor {
         }
     }
 
-    fn evaluate_support(&mut self) -> Vec<Vec3> {
-        let support = self.rig.evaluate(self.clip, self.time, &self.offsets);
+    fn evaluate_support(&mut self, surface: &Surface) -> Vec<Vec3> {
+        let mut support = self.rig.evaluate(self.clip, self.time, &self.offsets);
+        if self.previous_frame.is_some_and(|(clip, time)| {
+            clip != self.clip || self.time < time || self.time - time > 0.055
+        }) {
+            self.contact = None;
+        }
+        let contact = self
+            .contact
+            .get_or_insert_with(|| crate::model_view::BodyContact::new(&self.rig, surface));
+        let moving = self.clip.is_some() || self.offsets.iter().any(|&offset| offset != Vec3::ZERO);
+        contact.advance_imported(surface, &mut support, moving);
+        self.previous_frame = Some((self.clip, self.time));
         self.rig
             .animation_fold_zones(&self.retarget, &support, &mut self.manual_bend_zones);
         support
@@ -730,7 +754,7 @@ impl Editor {
             actor.test.frame = None;
             actor.pose_dirty = actor.test.enabled;
             if !actor.test.enabled {
-                let support = actor.evaluate_support();
+                let support = actor.evaluate_support(&self.simulation.surface);
                 self.simulation.set_imported_support(support);
             }
         } else if self.simulation.uses_demo_anatomy() {
@@ -1402,7 +1426,7 @@ impl Editor {
             }
         }
         if actor.pose_dirty {
-            let support = actor.evaluate_support();
+            let support = actor.evaluate_support(&self.simulation.surface);
             actor.pose_dirty = false;
             if self.simulation.set_imported_support(support) {
                 self.dirty = true;

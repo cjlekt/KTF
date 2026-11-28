@@ -152,13 +152,16 @@ impl ContactQuality {
     }
 }
 
-struct BodyContact {
+pub(crate) struct BodyContact {
     chest_pressure: f32,
     repulsion: f32,
 
     chest_faces: Vec<[usize; 3]>,
     contact_edges: Vec<[usize; 2]>,
     contact_mobility: Vec<f32>,
+    previous_surface: std::cell::RefCell<Vec<Vec3>>,
+    fallback_iterations: std::cell::Cell<usize>,
+    previous_surface_valid: std::cell::Cell<bool>,
     contact_quality: std::cell::Cell<ContactQuality>,
     contact_neighbors: Vec<Vec<(usize, f32)>>,
     relax_chest: bool,
@@ -171,7 +174,7 @@ struct BodyContact {
 }
 
 impl BodyContact {
-    fn new(rig: &ImportedRig, surface: &Surface) -> Self {
+    pub(crate) fn new(rig: &ImportedRig, surface: &Surface) -> Self {
         let (leg, soft) = rig.body_contact_groups(&surface.rest);
         let triangles = surface
             .faces()
@@ -276,6 +279,9 @@ impl BodyContact {
             chest_faces,
             contact_edges: contact_edges.into_iter().collect(),
             contact_mobility,
+            previous_surface: Default::default(),
+            fallback_iterations: Default::default(),
+            previous_surface_valid: Default::default(),
             contact_quality: std::cell::Cell::new(ContactQuality::default()),
             contact_neighbors,
             relax_chest: true,
@@ -655,6 +661,44 @@ impl BodyContact {
         quality
     }
 
+    pub(crate) fn advance_imported(
+        &self,
+        surface: &Surface,
+        points: &mut [Vec3],
+        enabled: bool,
+    ) -> usize {
+        let mut previous = self.previous_surface.borrow_mut();
+        self.contact_quality.set(ContactQuality::default());
+        self.fallback_iterations.set(0);
+        let mut hits = 0;
+        if enabled && self.repulsion > 0.0 {
+            // KTF-INVARIANT KTF-024: CCD needs an admissible starting surface.
+            // A penetrated pose is handled by the existing recovery path.
+            if self.previous_surface_valid.get() {
+                hits = crate::tissue_solver::solve_imported_sweep(
+                    &previous,
+                    points,
+                    &self.chest_faces,
+                    &self.triangles,
+                    &self.contact_edges,
+                    &self.contact_mobility,
+                );
+            }
+            if self.crossings(surface, points, |_, _| true) {
+                self.separate_chest(surface, points);
+            }
+        }
+        self.previous_surface_valid
+            .set(if enabled && self.repulsion > 0.0 {
+                self.contact_quality.get().crossings == 0
+            } else {
+                !self.crossings(surface, points, |_, _| true)
+            });
+        previous.clear();
+        previous.extend_from_slice(points);
+        hits
+    }
+
     fn separate_chest(&self, surface: &Surface, points: &mut [Vec3]) {
         self.contact_quality.set(ContactQuality::default());
         if self.repulsion == 0.0 {
@@ -750,6 +794,8 @@ impl BodyContact {
         let mut spread = correction.clone();
         let mut next = correction.clone();
         for _ in 0..iterations {
+            self.fallback_iterations
+                .set(self.fallback_iterations.get() + 1);
             correction.fill(Vec3::ZERO);
             active.fill(false);
             let mut quality = ContactQuality::default();
@@ -970,7 +1016,7 @@ struct ChestGravity {
 }
 
 impl ChestGravity {
-    fn new(rig: &ImportedRig, surface: &Surface) -> Self {
+    pub(crate) fn new(rig: &ImportedRig, surface: &Surface) -> Self {
         let target = rig.chest_softness(&rig.retarget(), &surface.rest);
         let mut weights = target.clone();
         // Relax the displacement field on connected material edges. Keep the
@@ -1186,7 +1232,14 @@ impl Model {
     }
 
     fn pose(&mut self) {
-        let positions = self.posed_body();
+        let mut positions = self.surface_with_drivers();
+        let active = self
+            .arms
+            .iter()
+            .flatten()
+            .any(|&id| self.offsets[id].length_squared() > 1e-8);
+        self.leg_contact
+            .advance_imported(&self.surface, &mut positions, active);
         if let Some(c) = &mut self.contact {
             c.sim.set_imported_support(positions.clone());
             c.sim.reset();
@@ -1918,9 +1971,48 @@ mod tests {
         assert!(!model.leg_contact.crosses_chest(&model.surface, &corrected));
         assert_eq!(model.posed_body(), corrected);
 
+        // Compare the viewer's history-dependent solve directly with the static path.
+        model.offsets[shoulder] = Vec3::ZERO;
+        let mut neutral = model.surface_with_drivers();
+        model
+            .leg_contact
+            .advance_imported(&model.surface, &mut neutral, false);
+        for y in (1..=16).map(|step| -5.0 * step as f32) {
+            model.offsets[shoulder] = Vec3::new(0.0, y, 0.0);
+            let mut p = model.surface_with_drivers();
+            model
+                .leg_contact
+                .advance_imported(&model.surface, &mut p, true);
+        }
+        for z in (0..=24).map(|step| -5.0 * step as f32) {
+            model.offsets[shoulder] = Vec3::new(0.0, -80.0, z);
+            let mut p = model.surface_with_drivers();
+            let start = std::time::Instant::now();
+            let hits = model
+                .leg_contact
+                .advance_imported(&model.surface, &mut p, true);
+            let time = start.elapsed();
+            let ratio = model
+                .leg_contact
+                .contact_edges
+                .iter()
+                .filter_map(|&[a, b]| {
+                    let rest = model.surface.rest[a].distance(model.surface.rest[b]);
+                    (rest > 0.008).then(|| p[a].distance(p[b]) / rest)
+                })
+                .fold(1.0_f32, f32::max);
+            let residual = model
+                .leg_contact
+                .contact_quality(&model.surface, &neutral, &p);
+            let sweeps = if hits > 0 { 6 } else { 0 };
+            println!("KTF-024 Z={z}: hits {hits}, CCD iterations {sweeps}, fallback iterations {}, crossings {}, depth {:.5}, edge ratio {ratio:.3}, time {time:?}", model.leg_contact.fallback_iterations.get(), residual.crossings, residual.signed_depth);
+            assert!(p.iter().all(|p| p.is_finite()));
+        }
+
         // KTF-TEST KTF-001: the reported approach must not tear the axillary surface.
         for z in [-90.0, -105.0, -115.0, -120.0, -125.0] {
             model.offsets[shoulder] = Vec3::new(0.0, -80.0, z);
+            model.leg_contact.fallback_iterations.set(0);
             let start = std::time::Instant::now();
             let points = model.posed_body();
             let elapsed = start.elapsed();
@@ -1934,9 +2026,10 @@ mod tests {
                 })
                 .fold(1.0_f32, f32::max);
             println!(
-                "KTF-001 Z={z}: edge ratio {ratio:.3}, crossings {}, separation estimate {:.5}, signed depth {:.5}, surface gap {:?}, stretch excess {:.5}, time {elapsed:?}",
+                "KTF-001 Z={z}: edge ratio {ratio:.3}, crossings {}, separation estimate {:.5}, signed depth {:.5}, surface gap {:?}, stretch excess {:.5}, fallback iterations {}, time {elapsed:?}",
                 model.leg_contact.contact_quality.get().crossings, model.leg_contact.contact_quality.get().overlap,
-                model.leg_contact.contact_quality.get().signed_depth, model.leg_contact.contact_quality.get().surface_gap, model.leg_contact.contact_quality.get().strain_excess
+                model.leg_contact.contact_quality.get().signed_depth, model.leg_contact.contact_quality.get().surface_gap, model.leg_contact.contact_quality.get().strain_excess,
+                model.leg_contact.fallback_iterations.get()
             );
             assert!(points.iter().all(|p| p.is_finite()));
             if z == -120.0 {
