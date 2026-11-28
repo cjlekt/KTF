@@ -1,0 +1,455 @@
+{
+  "schema_version": 1,
+  "source_checked": "2026-11-21",
+  "references": [
+    {
+      "id": "forearm-ring-suction-dic",
+      "title": "In vivo skin anisotropy dataset from annular suction test",
+      "year": 2022,
+      "doi": "10.1016/j.dib.2022.107835",
+      "source_type": "DIC_SEQUENCE",
+      "source_url": "https://pmc.ncbi.nlm.nih.gov/articles/PMC8784637/",
+      "data_url": "https://dmarc.femto-st.fr/fichiers/686/arborescence",
+      "rights": [
+        {
+          "scope": "publication",
+          "license": "CC-BY-4.0",
+          "source_url": "https://creativecommons.org/licenses/by/4.0/",
+          "commercial_use": true,
+          "modification_allowed": true,
+          "redistribution_allowed": true,
+          "attribution_required": true
+        },
+        {
+          "scope": "repository_files",
+          "license": "UNVERIFIED",
+          "source_url": "https://dmarc.femto-st.fr/fichiers/686/arborescence",
+          "commercial_use": null,
+          "modification_allowed": null,
+          "redistribution_allowed": null,
+          "attribution_required": null
+        }
+      ],
+      "region_tags": [
+        "FOREARM",
+        "ANTERIOR"
+      ],
+      "movement_tags": [
+        "SUCTION",
+        "STRETCH",
+        "RELEASE"
+      ],
+      "capture": {
+        "method": "DIC following annular suction",
+        "subject_count": 1
+      },
+      "evidence": [
+        {
+          "kind": "MEASURED",
+          "region": "FOREARM",
+          "state": "SUCTION",
+          "metric": "pressure_range",
+          "value": [
+            100,
+            500
+          ],
+          "unit": "mbar",
+          "locator": "Abstract"
+        },
+        {
+          "kind": "MEASURED",
+          "region": "FOREARM",
+          "state": "SUCTION",
+          "metric": "dic_roi_width",
+          "value": 5,
+          "unit": "mm",
+          "locator": "Section 1, DIC grid scale"
+        },
+        {
+          "kind": "OBSERVED",
+          "metric": "load_series",
+          "value": 30,
+          "unit": "series",
+          "locator": "Abstract"
+        }
+      ],
+      "confidence_for_ktf": "MEDIUM",
+      "limits": "Один участник. В статье приведены ссылки на данные и таблицы. Условия для отдельных файлов репозитория отдельно не подтверждены."
+    },
+    {
+      "id": "forearm-oce-anisotropy",
+      "title": "Probing elastic anisotropy of human skin in vivo with light using non-contact acoustic micro-tapping OCE and polarization sensitive OCT",
+      "year": 2022,
+      "doi": "10.1038/s41598-022-07775-3",
+      "source_type": "PAPER",
+      "source_url": "https://pmc.ncbi.nlm.nih.gov/articles/PMC8913799/",
+      "rights": [
+        {
+          "scope": "publication",
+          "license": "CC-BY-4.0",
+          "source_url": "https://creativecommons.org/licenses/by/4.0/",
+          "commercial_use": true,
+          "modification_allowed": true,
+          "redistribution_allowed": true,
+          "attribution_required": true
+        }
+      ],
+      "region_tags": [
+        "FOREARM"
+      ],
+      "movement_tags": [
+        "REST",
+        "MECHANICAL_WAVE"
+      ],
+      "capture": {
+        "method": "AμT-OCE and PS-OCT",
+        "subject_count": 5
+      },
+      "evidence": [
+        {
+          "kind": "OBSERVED",
+          "metric": "detected_elastic_anisotropy",
+          "value": 5,
+          "unit": "subjects",
+          "locator": "Abstract and Table 1"
+        }
+      ],
+      "confidence_for_ktf": "MEDIUM",
+      "limits": "Направления зависят от участника и места измерения. Метод, глубина и режим нагружения отличаются от DIC при сгибании."
+    },
+    {
+      "id": "elbow-skin-mobility",
+      "title": "A study on skin mobility according to joint movement",
+      "year": 2023,
+      "doi": "10.1111/srt.13288",
+      "source_type": "PAPER",
+      "source_url": "https://onlinelibrary.wiley.com/doi/full/10.1111/srt.13288",
+      "rights": [
+        {
+          "scope": "publication",
+          "license": "CHECK_SOURCE",
+          "source_url": "https://onlinelibrary.wiley.com/doi/full/10.1111/srt.13288",
+          "commercial_use": null,
+          "modification_allowed": null,
+          "redistribution_allowed": null,
+          "attribution_required": null
+        }
+      ],
+      "region_tags": [
+        "ELBOW",
+        "UPPER_ARM"
+      ],
+      "movement_tags": [
+        "FLEXION"
+      ],
+      "capture": {
+        "method": "digital radiography and skin landmarks"
+      },
+      "evidence": [
+        {
+          "kind": "MEASURED",
+          "region": "ELBOW",
+          "state": "FLEXION",
+          "metric": "total_skin_marker_mobility_mean_sd",
+          "value": {
+            "outer_quarter": [
+              18.95,
+              5.91
+            ],
+            "half": [
+              34.09,
+              7.87
+            ],
+            "inner_three_quarters": [
+              51.14,
+              8.73
+            ],
+            "full": [
+              78.76,
+              12.24
+            ]
+          },
+          "unit": "mm",
+          "locator": "Table 3",
+          "notes": "Суммарное перемещение по протоколу исследования. Доля диапазона относится к индивидуальной полной амплитуде сгибания."
+        }
+      ],
+      "confidence_for_ktf": "MEDIUM",
+      "limits": "Суммарная метрика смещения меток. Её нельзя сравнивать напрямую с перцентилем смещения вершин KTF."
+    },
+    {
+      "id": "knee-residuum-dic",
+      "title": "A framework for measuring the time-varying shape and full-field deformation of residual limbs using 3D digital image correlation",
+      "year": 2019,
+      "source_type": "PAPER",
+      "source_url": "https://pmc.ncbi.nlm.nih.gov/articles/PMC6783393/",
+      "rights": [
+        {
+          "scope": "publication",
+          "license": "CHECK_SOURCE",
+          "source_url": "https://pmc.ncbi.nlm.nih.gov/articles/PMC6783393/",
+          "commercial_use": null,
+          "modification_allowed": null,
+          "redistribution_allowed": null,
+          "attribution_required": null
+        }
+      ],
+      "region_tags": [
+        "KNEE",
+        "ANTERIOR",
+        "POSTERIOR",
+        "RESIDUAL_LIMB"
+      ],
+      "movement_tags": [
+        "FLEXION",
+        "EXTENSION"
+      ],
+      "capture": {
+        "method": "synchronized 3D-DIC",
+        "subject_count": 1
+      },
+      "evidence": [
+        {
+          "kind": "MEASURED",
+          "region": "KNEE_ANTERIOR",
+          "state": "FLEXION",
+          "metric": "approx_peak_tensile_green_lagrange",
+          "value": 0.15,
+          "unit": "fraction",
+          "locator": "Results, Knee Flexion and Extension, Figure 7"
+        },
+        {
+          "kind": "MEASURED",
+          "region": "KNEE_POSTERIOR",
+          "state": "FLEXION",
+          "metric": "approx_peak_compressive_green_lagrange",
+          "value": -0.25,
+          "unit": "fraction",
+          "locator": "Results, Knee Flexion and Extension, Figure 7"
+        }
+      ],
+      "confidence_for_ktf": "LOW",
+      "limits": "Остаточная конечность одного участника. Для полной модели годится как ориентир пространственного распределения знаков, а не численный целевой допуск."
+    },
+    {
+      "id": "gelsight-regional-depth",
+      "title": "In Vivo Skin 3-D Surface Reconstruction and Wrinkle Depth Estimation Using Handheld High Resolution Tactile Sensing",
+      "year": 2025,
+      "doi": "10.1002/adhm.202504402",
+      "source_type": "HEIGHT_MAP",
+      "source_url": "https://pmc.ncbi.nlm.nih.gov/articles/PMC13005686/",
+      "rights": [
+        {
+          "scope": "publication",
+          "license": "CC-BY-NC-ND-4.0",
+          "source_url": "https://creativecommons.org/licenses/by-nc-nd/4.0/",
+          "commercial_use": false,
+          "modification_allowed": false,
+          "redistribution_allowed": true,
+          "attribution_required": true
+        }
+      ],
+      "region_tags": [
+        "FOREHEAD",
+        "UPPER_ARM",
+        "ELBOW",
+        "HAND",
+        "KNUCKLE",
+        "FINGER"
+      ],
+      "movement_tags": [
+        "REST"
+      ],
+      "capture": {
+        "method": "GelSight contact topography",
+        "subject_count": 15
+      },
+      "evidence": [
+        {
+          "kind": "MEASURED",
+          "region": "MULTIPLE_SITES",
+          "state": "REST",
+          "metric": "mean_of_site_p80_depth",
+          "value": {
+            "upper_arm": 11.09,
+            "inside_elbow": 14.35,
+            "forehead": 14.88,
+            "back_of_hand": 21.12,
+            "top_of_finger": 28.46,
+            "knuckle": 35.9
+          },
+          "unit": "um",
+          "locator": "Section 2.3, Figure 5E / Table S4"
+        },
+        {
+          "kind": "MEASURED",
+          "region": "CALIBRATION_OBJECTS",
+          "state": "REST",
+          "metric": "depth_mae",
+          "value": 12.55,
+          "unit": "um",
+          "locator": "Abstract",
+          "notes": "Ошибка измерена на тестовых объектах с бороздами, а не на коже участников."
+        }
+      ],
+      "confidence_for_ktf": "MEDIUM",
+      "limits": "Результаты относятся к процедуре контакта и статистике P80. До метрической шкалы и определения высоты текущий DSN нельзя сравнивать по глубине."
+    },
+    {
+      "id": "dynamic-faust",
+      "title": "Dynamic FAUST: Registering Human Bodies in Motion",
+      "year": 2017,
+      "source_type": "FOUR_D_SCAN",
+      "source_url": "https://dfaust.is.tue.mpg.de/",
+      "rights": [
+        {
+          "scope": "dataset",
+          "license": "RESEARCH_LICENSE",
+          "source_url": "https://dfaust.is.tue.mpg.de/license.html",
+          "commercial_use": false,
+          "modification_allowed": null,
+          "redistribution_allowed": false,
+          "attribution_required": null
+        }
+      ],
+      "region_tags": [
+        "WHOLE_BODY"
+      ],
+      "movement_tags": [
+        "DYNAMIC_MOTION"
+      ],
+      "capture": {
+        "method": "registered 4D scans",
+        "fps": 60
+      },
+      "evidence": [
+        {
+          "kind": "OBSERVED",
+          "metric": "raw_and_aligned_meshes",
+          "value": 40000,
+          "unit": "meshes",
+          "locator": "Dataset project abstract"
+        }
+      ],
+      "confidence_for_ktf": "MEDIUM",
+      "limits": "Геометрия макроуровня. Нет эталона пор или микробороздок."
+    },
+    {
+      "id": "multiface",
+      "title": "Multiface",
+      "year": 2022,
+      "source_type": "DATASET",
+      "source_url": "https://github.com/facebookresearch/multiface",
+      "rights": [
+        {
+          "scope": "dataset",
+          "license": "CC-BY-NC-4.0",
+          "source_url": "https://github.com/facebookresearch/multiface/blob/main/LICENSE",
+          "commercial_use": false,
+          "modification_allowed": true,
+          "redistribution_allowed": true,
+          "attribution_required": true
+        }
+      ],
+      "region_tags": [
+        "FACE",
+        "FOREHEAD"
+      ],
+      "movement_tags": [
+        "FACIAL_ACTION",
+        "SPEECH"
+      ],
+      "capture": {
+        "method": "multi-view capture with tracked meshes"
+      },
+      "evidence": [
+        {
+          "kind": "OBSERVED",
+          "metric": "tracked_geometry_available",
+          "value": true,
+          "unit": "boolean",
+          "locator": "Repository README, Data Format"
+        }
+      ],
+      "confidence_for_ktf": "MEDIUM",
+      "limits": "Для лицевого этапа. У встроенной FBX-сетки KTF нет головы."
+    },
+    {
+      "id": "elbow-photo-commons",
+      "title": "Elbow Skin.JPG",
+      "authors": [
+        "Sscare"
+      ],
+      "source_type": "PHOTO",
+      "source_url": "https://commons.wikimedia.org/wiki/File:Elbow_Skin.JPG",
+      "rights": [
+        {
+          "scope": "photograph",
+          "license": "PUBLIC_DOMAIN",
+          "source_url": "https://commons.wikimedia.org/wiki/File:Elbow_Skin.JPG#Licensing",
+          "commercial_use": true,
+          "modification_allowed": true,
+          "redistribution_allowed": true,
+          "attribution_required": false
+        }
+      ],
+      "region_tags": [
+        "ELBOW"
+      ],
+      "movement_tags": [
+        "STATIC"
+      ],
+      "capture": {
+        "scale_mm": null
+      },
+      "evidence": [
+        {
+          "kind": "OBSERVED",
+          "metric": "static_fold_appearance",
+          "value": true
+        }
+      ],
+      "confidence_for_ktf": "LOW",
+      "limits": "Статический снимок без масштаба и контролируемой нагрузки."
+    },
+    {
+      "id": "hand-photo-commons",
+      "title": "Hand skin closeup.jpg",
+      "authors": [
+        "Clump"
+      ],
+      "year": 2020,
+      "source_type": "PHOTO",
+      "source_url": "https://commons.wikimedia.org/wiki/File:Hand_skin_closeup.jpg",
+      "rights": [
+        {
+          "scope": "photograph",
+          "license": "CC0-1.0",
+          "source_url": "https://creativecommons.org/publicdomain/zero/1.0/",
+          "commercial_use": true,
+          "modification_allowed": true,
+          "redistribution_allowed": true,
+          "attribution_required": false
+        }
+      ],
+      "region_tags": [
+        "HAND"
+      ],
+      "movement_tags": [
+        "STATIC"
+      ],
+      "capture": {
+        "scale_mm": null
+      },
+      "evidence": [
+        {
+          "kind": "OBSERVED",
+          "metric": "dry_skin_furrow_appearance",
+          "value": true
+        }
+      ],
+      "confidence_for_ktf": "LOW",
+      "limits": "Сухая кожа руки. Снимок без метрической высоты и масштаба."
+    }
+  ]
+}

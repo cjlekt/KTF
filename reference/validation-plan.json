@@ -1,0 +1,93 @@
+{
+  "schema_version": 1,
+  "evidence_kind": "KTF_HYPOTHESIS",
+  "validation": [
+    {
+      "id": "elbow-flexion",
+      "layer": "macro_meso",
+      "regions": [
+        "ELBOW_ANTERIOR",
+        "ELBOW_POSTERIOR"
+      ],
+      "reference_ids": [
+        "elbow-skin-mobility"
+      ],
+      "protocol": "Independent poses at 0,30,60,90,120,145 degrees. Export two principal strains, reference tangent axes and displacement by vertex.",
+      "status": "SIMULATED_BASELINE",
+      "reference_comparison": "Requires matching marker tracks, pose fractions and model scale.",
+      "confidence": "MEDIUM"
+    },
+    {
+      "id": "knee-flexion",
+      "layer": "macro_meso",
+      "regions": [
+        "KNEE_ANTERIOR",
+        "KNEE_POSTERIOR"
+      ],
+      "reference_ids": [
+        "knee-residuum-dic"
+      ],
+      "protocol": "Independent poses at 0,30,60,90,120,135 degrees. Compare anterior extension against posterior compression.",
+      "status": "SIMULATED_BASELINE",
+      "reference_comparison": "Check regional signs before considering amplitudes. Residual limb study is a limited comparator.",
+      "confidence": "LOW"
+    },
+    {
+      "id": "forearm-suction-recovery",
+      "layer": "meso",
+      "regions": [
+        "FOREARM_ANTERIOR"
+      ],
+      "reference_ids": [
+        "forearm-ring-suction-dic",
+        "forearm-oce-anisotropy"
+      ],
+      "protocol": "Match ROI size, pressure sequence, axes, elapsed time and strain convention. Evaluate tensor / direction error and recovery half-time.",
+      "status": "PENDING_MATCHED_INPUT",
+      "confidence": "MEDIUM"
+    },
+    {
+      "id": "regional-microrelief",
+      "layer": "micro",
+      "regions": [
+        "ELBOW",
+        "UPPER_ARM",
+        "HAND",
+        "KNUCKLE",
+        "FOREHEAD"
+      ],
+      "reference_ids": [
+        "gelsight-regional-depth"
+      ],
+      "protocol": "Calibrate metre scale and extract comparable height profiles first. Compare site P80, spacing distribution and directional power spectrum. Separately compare pixel normals through shared edges and under retessellation.",
+      "status": "PENDING_METRIC_HEIGHT",
+      "confidence": "MEDIUM"
+    },
+    {
+      "id": "forehead-brow-raise",
+      "layer": "meso",
+      "regions": [
+        "FOREHEAD"
+      ],
+      "reference_ids": [
+        "multiface"
+      ],
+      "protocol": "Neutral, lift, hold, release. Compare orientation, spacing and persistence of wrinkles after registration.",
+      "status": "PENDING_FACE_MESH",
+      "confidence": "LOW"
+    },
+    {
+      "id": "soft-tissue-macro",
+      "layer": "macro",
+      "regions": [
+        "WHOLE_BODY"
+      ],
+      "reference_ids": [
+        "dynamic-faust"
+      ],
+      "protocol": "Align skeleton and timestamps before comparing trajectory and phase lag of selected regions. Keep abdomen, glutes, lower back and ankle confidence low without local strain captures.",
+      "status": "PENDING_MATCHED_INPUT",
+      "confidence": "LOW"
+    }
+  ]
+}

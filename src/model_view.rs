@@ -1,0 +1,2081 @@
+use crate::{
+    body_mesh::BodyMesh, camera::Camera, data::Surface, imported_rig::ImportedRig, render,
+};
+use eframe::{egui, egui_wgpu::RenderState};
+use glam::{Vec2, Vec3};
+use std::path::Path;
+
+fn arm_joints(rig: &ImportedRig) -> [Option<usize>; 4] {
+    use crate::motion::JointRole::*;
+    let roles = rig.retarget();
+    [LeftUpperArm, LeftForearm, RightUpperArm, RightForearm].map(|r| roles.joints[r as usize])
+}
+
+struct SkinLayer {
+    normals: crate::dynamic_normals::DynamicNormals,
+    joints: crate::imported_rig::Retarget,
+    zones: Vec<f32>,
+}
+
+#[derive(Clone, Copy, PartialEq, Default)]
+enum TouchTool {
+    Driver,
+    #[default]
+    Camera,
+    Pinch,
+    Press,
+}
+
+struct Contact {
+    sim: crate::physics::Simulation,
+    grab: Option<crate::physics::Grab>,
+    origin: Vec3,
+    plane_normal: Vec3,
+    active: bool,
+    accumulator: f32,
+}
+
+impl Contact {
+    fn advance(&mut self, dt: f32) {
+        self.accumulator += dt.clamp(0.0, 0.033);
+        while self.accumulator >= crate::physics::STEP {
+            self.sim.step(self.grab.as_ref());
+            self.accumulator -= crate::physics::STEP;
+        }
+        if self.grab.is_none() && self.sim.is_settled() {
+            self.sim.reset();
+            self.active = false;
+            self.accumulator = 0.0;
+        }
+    }
+}
+
+fn closest_on_face(p: Vec3, a: Vec3, b: Vec3, c: Vec3, n: Vec3) -> Vec3 {
+    let projected = p - n * (p - a).dot(n);
+    let mut closest = a;
+    let mut inside = true;
+    for (u, v) in [(a, b), (b, c), (c, a)] {
+        let edge = v - u;
+        inside &= edge.cross(projected - u).dot(n) >= 0.0;
+        let q = u + edge * ((p - u).dot(edge) / edge.length_squared().max(1e-12)).clamp(0.0, 1.0);
+        if q.distance_squared(p) < closest.distance_squared(p) {
+            closest = q;
+        }
+    }
+    if inside {
+        projected
+    } else {
+        closest
+    }
+}
+fn edges_cross_face(edge_face: [Vec3; 3], face: [Vec3; 3]) -> bool {
+    let [a, b, c] = face;
+    (0..3).any(|i| {
+        let start = edge_face[i];
+        let edge = edge_face[(i + 1) % 3] - start;
+        let length = edge.length();
+        length > 1e-6
+            && crate::physics::ray_triangle(start, edge / length, a, b, c)
+                .is_some_and(|(t, _)| t > 1e-5 && t < length - 1e-5)
+    })
+}
+struct BodyContact {
+    chest_pressure: f32,
+    repulsion: f32,
+
+    chest_faces: Vec<[usize; 3]>,
+    relax_chest: bool,
+    chest_edges: Vec<Vec<(usize, f32)>>,
+    chest: Vec<(usize, f32)>,
+    neighbors: Vec<Vec<usize>>,
+    triangles: Vec<[usize; 3]>,
+    limb_neighbors: Vec<Vec<usize>>,
+    receivers: Vec<(usize, f32)>,
+}
+
+impl BodyContact {
+    fn new(rig: &ImportedRig, surface: &Surface) -> Self {
+        let (leg, soft) = rig.body_contact_groups(&surface.rest);
+        let triangles = surface
+            .faces()
+            .filter(|f| f.len() == 3 && f.iter().all(|&i| leg[i]))
+            .map(|f| [f[0], f[1], f[2]])
+            .collect();
+        let mut neighbors = vec![Vec::new(); surface.rest.len()];
+        let mut limb_neighbors = vec![Vec::new(); surface.rest.len()];
+        for face in surface.faces() {
+            for (a, b) in face.iter().zip(face.iter().cycle().skip(1)) {
+                if leg[*a] && leg[*b] {
+                    limb_neighbors[*a].push(*b);
+                    limb_neighbors[*b].push(*a);
+                }
+                if soft[*a] > 0.01 && soft[*b] > 0.01 {
+                    neighbors[*a].push(*b);
+                    neighbors[*b].push(*a);
+                }
+            }
+        }
+        for n in neighbors.iter_mut().chain(&mut limb_neighbors) {
+            n.sort_unstable();
+            n.dedup();
+        }
+        let receivers = soft
+            .into_iter()
+            .enumerate()
+            .filter(|(_, w)| *w > 0.01)
+            .collect();
+        let mut chest = rig.chest_side_weights(&surface.rest);
+        for ((_, weight), smoothed) in chest
+            .iter_mut()
+            .zip(ChestGravity::new(rig, surface).weights)
+        {
+            *weight = smoothed;
+        }
+        let mut chest_edges = vec![Vec::new(); surface.rest.len()];
+        let polygons = if rig.appearance.author_faces.is_empty() {
+            &surface.body_faces
+        } else {
+            &rig.appearance.author_faces
+        };
+        for face in polygons {
+            for (&a, &b) in face.iter().zip(face.iter().cycle().skip(1)) {
+                let length = surface.rest[a].distance(surface.rest[b]);
+                if length > 1e-6 && (chest[a].1 > 0.0 || chest[b].1 > 0.0) {
+                    chest_edges[a].push((b, length));
+                    chest_edges[b].push((a, length));
+                }
+            }
+        }
+        for edges in &mut chest_edges {
+            edges.sort_unstable_by_key(|&(j, _)| j);
+            edges.dedup_by_key(|edge| edge.0);
+        }
+        let chest_faces = surface
+            .body_faces
+            .iter()
+            .filter(|face| {
+                face.len() == 3
+                    && face.iter().all(|&i| !leg[i])
+                    && face.iter().any(|&i| chest[i].1 > 0.04)
+            })
+            .map(|face| [face[0], face[1], face[2]])
+            .collect();
+        Self {
+            chest_pressure: 1.0,
+            repulsion: 0.2,
+
+            chest_faces,
+            relax_chest: true,
+            chest_edges,
+            chest,
+            neighbors,
+            triangles,
+            limb_neighbors,
+            receivers,
+        }
+    }
+
+    fn apply(&self, surface: &Surface, points: &mut [Vec3]) {
+        use std::collections::HashMap;
+        if self.triangles.is_empty() || self.receivers.is_empty() {
+            return;
+        }
+        const CELL: f32 = 0.12;
+        const LIMIT: f32 = 0.085;
+        let key = |p: Vec3| (p / CELL).floor().as_ivec3();
+        let mut cells: HashMap<_, Vec<usize>> = HashMap::new();
+        for (i, &t) in self.triangles.iter().enumerate() {
+            let [a, b, c] = t.map(|v| points[v]);
+            let lo = key(a.min(b).min(c));
+            let hi = key(a.max(b).max(c));
+            for x in lo.x..=hi.x {
+                for y in lo.y..=hi.y {
+                    for z in lo.z..=hi.z {
+                        cells.entry((x, y, z)).or_default().push(i);
+                    }
+                }
+            }
+        }
+        let mut normals = vec![Vec3::ZERO; points.len()];
+        surface.normals(points, &mut normals);
+        let mut depths = vec![0.0; points.len()];
+        let mut chest_directions: Vec<_> = normals.iter().map(|&n| -n).collect();
+        let mut limb_push = vec![Vec3::ZERO; points.len()];
+        let mut limb_weight = vec![0.0; points.len()];
+        for &(i, soft) in &self.receivers {
+            let p = points[i];
+            let dir = -normals[i];
+            let search = 0.65;
+            let end = p + dir * search;
+            const MARGIN: f32 = 0.024;
+            let pad = Vec3::splat(MARGIN);
+            let near_lo = key(p - pad);
+            let near_hi = key(p + pad);
+            let lo = key(p.min(end)).min(near_lo);
+            let hi = key(p.max(end)).max(near_hi);
+            let mut closest = MARGIN;
+            let mut shallow = 0.0_f32;
+            let mut nearest = search;
+            let mut exiting = false;
+            let mut near_contact = None;
+            let mut deep_contact = None;
+            for x in lo.x..=hi.x {
+                for y in lo.y..=hi.y {
+                    for z in lo.z..=hi.z {
+                        if let Some(ids) = cells.get(&(x, y, z)) {
+                            for &id in ids {
+                                let tri = self.triangles[id];
+                                let [a, b, c] = tri.map(|v| points[v]);
+                                if self.chest[i].1 > 0.0
+                                    && x >= near_lo.x
+                                    && x <= near_hi.x
+                                    && y >= near_lo.y
+                                    && y <= near_hi.y
+                                    && z >= near_lo.z
+                                    && z <= near_hi.z
+                                {
+                                    let n = (b - a).cross(c - a).normalize_or_zero();
+                                    if n.dot(dir) > 0.05
+                                        && tri.iter().all(|&v| {
+                                            surface.rest[i].distance_squared(surface.rest[v])
+                                                > 0.08_f32.powi(2)
+                                        })
+                                    {
+                                        let q = closest_on_face(p, a, b, c, n);
+                                        let delta = p - q;
+                                        let gap = delta.length();
+                                        if gap < closest {
+                                            closest = gap;
+                                            let signed =
+                                                if delta.dot(n) < 0.0 { -gap } else { gap };
+                                            // A narrow skin contact band is independent of the final separation pass.
+                                            shallow = (0.004 - signed).max(0.0);
+                                            near_contact = Some((tri, q, n));
+                                        }
+                                    }
+                                }
+                                if let Some((d, weights)) =
+                                    crate::physics::ray_triangle(p, dir, a, b, c)
+                                {
+                                    let [ra, rb, rc] = tri.map(|v| surface.rest[v]);
+                                    let rest_delta = surface.rest[i]
+                                        - (ra * weights.x + rb * weights.y + rc * weights.z);
+                                    if rest_delta.length() < d + 0.08 {
+                                        continue;
+                                    }
+                                    if d < nearest {
+                                        nearest = d;
+                                        exiting = (b - a).cross(c - a).dot(dir) > 0.0;
+                                        deep_contact = Some((tri, weights));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            let depth = shallow.max(if exiting { nearest } else { 0.0 }).min(LIMIT) * soft;
+            let weight = self.chest[i].1;
+            let influence = (weight * 4.0).clamp(0.0, 1.0);
+            let depth = depth * (1.0 + influence * (self.chest_pressure - 1.0));
+            depths[i] = depth;
+
+            let hit = if exiting && nearest > shallow {
+                deep_contact.map(|(tri, bary)| (tri, bary, dir))
+            } else {
+                near_contact.map(|(tri, q, n)| {
+                    let [a, b, c] = tri.map(|v| points[v]);
+                    let axis = (dir + n).normalize_or(dir);
+                    let area = (b - a).cross(c - a).dot(n).max(1e-10);
+                    let bary = Vec3::new(
+                        (b - q).cross(c - q).dot(n),
+                        (c - q).cross(a - q).dot(n),
+                        (a - q).cross(b - q).dot(n),
+                    ) / area;
+                    (tri, bary.max(Vec3::ZERO), axis)
+                })
+            };
+            if let Some((tri, bary, axis)) = hit.filter(|_| depth > 0.0 && influence > 0.0) {
+                // Split the shared displacement 3:1 at full mask weight.
+                let arm_depth = 0.25 * depth * influence;
+                depths[i] -= arm_depth;
+                chest_directions[i] = dir.lerp(axis, influence).normalize_or(dir);
+                for (v, w) in tri.into_iter().zip(bary.to_array()) {
+                    limb_push[v] -= axis * (arm_depth * w);
+                    limb_weight[v] += w;
+                }
+            }
+        }
+        if !depths.iter().any(|&d| d > 0.0) {
+            return;
+        }
+        let reference = (self.relax_chest
+            && self
+                .receivers
+                .iter()
+                .any(|&(i, _)| self.chest[i].1 > 0.0 && depths[i] > 0.0))
+        .then(|| points.to_vec());
+        let contact_depth = depths.clone();
+        let mut next = depths.clone();
+        for _ in 0..5 {
+            for &(i, _) in &self.receivers {
+                let mut sum = 0.0;
+                let mut total = 0.0;
+                for &j in &self.neighbors[i] {
+                    let w = normals[i].dot(normals[j]).max(0.0).powi(2)
+                        / surface.rest[i].distance(surface.rest[j]).max(0.008);
+                    sum += w * depths[j];
+                    total += w;
+                }
+                if total > 0.0 {
+                    next[i] = 0.45 * depths[i] + 0.55 * sum / total;
+                }
+            }
+            std::mem::swap(&mut depths, &mut next);
+        }
+        // First-order displaced volume on the posed surface, kept separate for each breast.
+        let mut area = vec![0.0; points.len()];
+        for face in surface.faces() {
+            for edge in face[1..].windows(2) {
+                let [a, b, c] = [face[0], edge[0], edge[1]];
+                let share = (points[b] - points[a])
+                    .cross(points[c] - points[a])
+                    .length()
+                    / 6.0;
+                for j in [a, b, c] {
+                    area[j] += share;
+                }
+            }
+        }
+        let mut displaced = [0.0; 2];
+        let mut capacity = [0.0; 2];
+        let mut lifts = Vec::new();
+        let mut free_area = [0.0; 2];
+        for &(i, _) in &self.receivers {
+            let (side, w) = self.chest[i];
+            if w <= 0.0 {
+                continue;
+            }
+            displaced[side] += area[i] * depths[i] * w;
+            // Fade over the footprint rather than switching expansion abruptly at its border.
+            let t = (contact_depth[i].max(depths[i]) / 0.012).clamp(0.0, 1.0);
+            let free = w * (1.0 - t * t * (3.0 - 2.0 * t));
+            let up = normals[i].y.max(0.0);
+            let shape = free * up;
+            capacity[side] += area[i] * shape * up;
+            free_area[side] += area[i] * free;
+            lifts.push((i, side, shape, free));
+        }
+        // Share one displacement budget between lift and outward expansion.
+        for (i, side, shape, free) in lifts {
+            let height = (0.55 * displaced[side] / capacity[side].max(1e-7)).min(LIMIT);
+            let outward = (0.45 * displaced[side] / free_area[side].max(1e-7)).min(LIMIT);
+            points[i] += normals[i] * (free * outward);
+            points[i].y += shape * height;
+        }
+        let target: Vec<_> = chest_directions
+            .iter()
+            .zip(&depths)
+            .map(|(&axis, &depth)| axis * depth)
+            .collect();
+        let mut displacement = target.clone();
+        let mut next = displacement.clone();
+        for _ in 0..4 {
+            for &(i, _) in &self.receivers {
+                let (side, weight) = self.chest[i];
+                if weight <= 0.0 {
+                    continue;
+                }
+                let (sum, total) = self.neighbors[i]
+                    .iter()
+                    .filter(|&&j| self.chest[j].0 == side)
+                    .fold((Vec3::ZERO, 0.0), |(sum, total), &j| {
+                        let w = 0.022 / surface.rest[i].distance(surface.rest[j]).max(0.008);
+                        (sum + displacement[j] * w, total + w)
+                    });
+                next[i] = (target[i] + sum) / (1.0 + total);
+            }
+            std::mem::swap(&mut displacement, &mut next);
+        }
+        for &(i, _) in &self.receivers {
+            let w = (self.chest[i].1 * 4.0).clamp(0.0, 1.0);
+            points[i] += target[i].lerp(displacement[i], w);
+        }
+        if limb_weight.iter().any(|&w| w > 0.0) {
+            for (push, &w) in limb_push.iter_mut().zip(&limb_weight) {
+                *push /= w.max(1e-6);
+            }
+            let target = limb_push.clone();
+            let mut next = limb_push.clone();
+            // Minimize the change in displacement along skin edges, keeping a
+            // soft anchor to both the contact target and the posed arm.
+            for _ in 0..6 {
+                for (i, edges) in self
+                    .limb_neighbors
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, e)| !e.is_empty())
+                {
+                    let (sum, total) = edges.iter().fold((Vec3::ZERO, 0.0), |(sum, total), &j| {
+                        let w = 0.018 / surface.rest[i].distance(surface.rest[j]).max(0.008);
+                        (sum + limb_push[j] * w, total + w)
+                    });
+                    let anchor = if limb_weight[i] > 0.0 { 2.0 } else { 0.55 };
+                    next[i] = (sum + target[i] * anchor) / (total + anchor);
+                }
+                std::mem::swap(&mut limb_push, &mut next);
+            }
+            for (p, d) in points.iter_mut().zip(limb_push) {
+                *p += d;
+            }
+        }
+        if let Some(reference) = reference {
+            self.redistribute_chest(&reference, &normals, &contact_depth, points);
+        }
+    }
+
+    #[cfg(test)]
+    fn crosses_chest(&self, surface: &Surface, points: &[Vec3]) -> bool {
+        self.crossings(surface, points, |_, _| true)
+    }
+
+    fn crossings(
+        &self,
+        surface: &Surface,
+        points: &[Vec3],
+        mut visit: impl FnMut([usize; 3], [usize; 3]) -> bool,
+    ) -> bool {
+        use std::collections::HashMap;
+        if self.chest_faces.is_empty() {
+            return false;
+        }
+        let cell = |p: Vec3| (p / 0.10).floor().as_ivec3();
+        let mut cells = HashMap::<_, Vec<usize>>::new();
+        let bounds = |tri: [usize; 3]| {
+            let [a, b, c] = tri.map(|v| points[v]);
+            (cell(a.min(b).min(c)), cell(a.max(b).max(c)))
+        };
+        for (index, &tri) in self.chest_faces.iter().enumerate() {
+            let (lo, hi) = bounds(tri);
+            for x in lo.x..=hi.x {
+                for y in lo.y..=hi.y {
+                    for z in lo.z..=hi.z {
+                        cells.entry((x, y, z)).or_default().push(index);
+                    }
+                }
+            }
+        }
+        for &limb in &self.triangles {
+            let (lo, hi) = bounds(limb);
+            let a = limb.map(|v| points[v]);
+            let rest_center = limb.map(|v| surface.rest[v]).into_iter().sum::<Vec3>() / 3.0;
+            for x in lo.x..=hi.x {
+                for y in lo.y..=hi.y {
+                    for z in lo.z..=hi.z {
+                        let Some(candidates) = cells.get(&(x, y, z)) else {
+                            continue;
+                        };
+                        for &index in candidates {
+                            let chest = self.chest_faces[index];
+                            let other =
+                                chest.map(|v| surface.rest[v]).into_iter().sum::<Vec3>() / 3.0;
+                            // Exclude the anatomical transition between the arm and torso.
+                            if other.distance_squared(rest_center) < 0.055_f32.powi(2) {
+                                continue;
+                            }
+                            let b = chest.map(|v| points[v]);
+                            if (edges_cross_face(a, b) || edges_cross_face(b, a))
+                                && visit(limb, chest)
+                            {
+                                return true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        false
+    }
+    fn separate_chest(&self, surface: &Surface, points: &mut [Vec3]) {
+        if self.repulsion == 0.0 {
+            return;
+        }
+        let original = points.to_vec();
+        crate::tissue_solver::solve_imported_contact(
+            &surface.rest,
+            points,
+            &self.chest_faces,
+            &self.triangles,
+            self.repulsion,
+        );
+        self.separate_remaining_intersections(surface, points, 64);
+        if self.crossings(surface, points, |_, _| true) {
+            let mut retry = original.clone();
+            self.separate_remaining_intersections(surface, &mut retry, 128);
+            if !self.crossings(surface, &retry, |_, _| true) {
+                points.copy_from_slice(&retry);
+            }
+        }
+        // Relax the entire displacement, including the imported shell pass.
+        // Keep the closest tested pose on the separated side of first contact.
+        if points != original && !self.crossings(surface, points, |_, _| true) {
+            self.smooth_contact(surface, &original, points);
+            let solved = points.to_vec();
+            let mut trial = original.clone();
+            let mut lo = 0.0;
+            let mut hi = 1.0;
+            if self.crossings(surface, &original, |_, _| true) {
+                for _ in 0..10 {
+                    let blend = (lo + hi) * 0.5;
+                    for ((p, a), b) in trial.iter_mut().zip(&original).zip(&solved) {
+                        *p = a.lerp(*b, blend);
+                    }
+                    if self.crossings(surface, &trial, |_, _| true) {
+                        lo = blend;
+                    } else {
+                        hi = blend;
+                        points.copy_from_slice(&trial);
+                    }
+                }
+            }
+        }
+    }
+
+    fn separate_remaining_intersections(
+        &self,
+        surface: &Surface,
+        points: &mut [Vec3],
+        iterations: usize,
+    ) {
+        let base = points.to_vec();
+        let mut normals = vec![Vec3::ZERO; points.len()];
+        surface.normals(points, &mut normals);
+        let mut correction = normals.clone();
+        let mut active = vec![false; points.len()];
+        let mut touched = false;
+        let mut spread = correction.clone();
+        let mut next = correction.clone();
+        for _ in 0..iterations {
+            correction.fill(Vec3::ZERO);
+            active.fill(false);
+            let mut any = false;
+            self.crossings(surface, points, |limb, chest| {
+                any = true;
+                let [a, b, c] = limb.map(|i| points[i]);
+                let arm_normal = (b - a).cross(c - a).normalize_or_zero();
+                let inward = -chest
+                    .map(|i| normals[i])
+                    .into_iter()
+                    .sum::<Vec3>()
+                    .normalize_or_zero();
+                // Choose the least separating translation among outward-facing face axes.
+                let preferred = (inward + arm_normal * 0.35).normalize_or(inward);
+                let mut axis = preferred;
+                let mut overlap = f32::INFINITY;
+                for candidate in [preferred, inward, arm_normal] {
+                    if candidate.dot(preferred) < 0.5 {
+                        continue;
+                    }
+                    let arm_limit = [a, b, c]
+                        .into_iter()
+                        .map(|p| p.dot(candidate))
+                        .fold(f32::NEG_INFINITY, f32::max);
+                    let chest_limit = chest
+                        .iter()
+                        .map(|&i| points[i].dot(candidate))
+                        .fold(f32::INFINITY, f32::min);
+                    let distance = (arm_limit - chest_limit).max(0.0);
+                    if distance < overlap {
+                        axis = candidate;
+                        overlap = distance;
+                    }
+                }
+                let depth = (overlap + 0.002 * self.repulsion).min(0.045 * self.repulsion);
+                for (face, delta) in [
+                    (chest, axis * (depth * 0.75)),
+                    (limb, -axis * (depth * 0.25)),
+                ] {
+                    for i in face {
+                        if correction[i].length_squared() < delta.length_squared() {
+                            correction[i] = delta;
+                        }
+                        active[i] = true;
+                    }
+                }
+                false
+            });
+            if !any {
+                if touched {
+                    self.smooth_contact(surface, &base, points);
+                }
+                break;
+            }
+            touched = true;
+            spread.copy_from_slice(&correction);
+            for _ in 0..15 {
+                for (i, slot) in next.iter_mut().enumerate() {
+                    let mean = self.contact_neighbor_mean(surface, i, &spread);
+                    *slot = if active[i] {
+                        correction[i] * 0.68 + mean * 0.32
+                    } else {
+                        mean * 0.91
+                    };
+                }
+                std::mem::swap(&mut spread, &mut next);
+            }
+            for (p, d) in points.iter_mut().zip(&spread) {
+                *p += *d;
+            }
+        }
+    }
+    fn contact_neighbor_mean(&self, surface: &Surface, i: usize, field: &[Vec3]) -> Vec3 {
+        let edges = if self.chest[i].1 > 0.0 {
+            &self.neighbors[i]
+        } else {
+            &self.limb_neighbors[i]
+        };
+        let (sum, total) = edges.iter().fold((Vec3::ZERO, 0.0), |(sum, total), &j| {
+            let weight = surface.rest[i].distance(surface.rest[j]).max(0.008).recip();
+            (sum + field[j] * weight, total + weight)
+        });
+        if total > 0.0 {
+            sum / total
+        } else {
+            Vec3::ZERO
+        }
+    }
+
+    fn smooth_contact(&self, surface: &Surface, base: &[Vec3], points: &mut [Vec3]) {
+        let original: Vec<_> = points.iter().zip(base).map(|(&p, &b)| p - b).collect();
+        let mut field = original.clone();
+        let mut next = field.clone();
+        for _ in 0..20 {
+            for (i, value) in next.iter_mut().enumerate() {
+                *value = original[i] * 0.12 + self.contact_neighbor_mean(surface, i, &field) * 0.88;
+            }
+            std::mem::swap(&mut field, &mut next);
+        }
+        // Keep smoothing where it is admissible. A crossing on one face should
+        // only reduce the step on that face and its contact partner.
+        let mut blend = vec![1.0_f32; points.len()];
+        let mut blocked = vec![false; points.len()];
+        for _ in 0..12 {
+            for i in 0..points.len() {
+                next[i] = points[i] + (field[i] - original[i]) * blend[i];
+            }
+            blocked.fill(false);
+            self.crossings(surface, &next, |limb, chest| {
+                for i in limb.into_iter().chain(chest) {
+                    blocked[i] = true;
+                }
+                false
+            });
+            if !blocked.iter().any(|&hit| hit) {
+                points.copy_from_slice(&next);
+                return;
+            }
+            for (amount, &hit) in blend.iter_mut().zip(&blocked) {
+                if hit {
+                    *amount = if *amount <= 0.125 { 0.0 } else { *amount * 0.5 };
+                }
+            }
+        }
+    }
+    fn redistribute_chest(
+        &self,
+        reference: &[Vec3],
+        normals: &[Vec3],
+        contact: &[f32],
+        points: &mut [Vec3],
+    ) {
+        let loaded = points.to_vec();
+        let mut next = loaded.clone();
+        for _ in 0..12 {
+            for &(i, _) in &self.receivers {
+                let (side, mask) = self.chest[i];
+                let edges = &self.chest_edges[i];
+                if mask <= 0.0 || edges.is_empty() {
+                    continue;
+                }
+                let mut correction = Vec3::ZERO;
+                let mut total = 0.0;
+                for &(j, rest_length) in edges {
+                    if self.chest[j].0 != side {
+                        continue;
+                    }
+                    let edge = points[j] - points[i];
+                    let length = edge.length();
+                    if length <= 1e-6 {
+                        continue;
+                    }
+                    let before = reference[j].distance(reference[i]);
+                    let weight = (0.018 / rest_length).clamp(0.25, 2.0);
+                    correction += edge * ((length - before) / length) * weight;
+                    total += weight;
+                }
+                let n = normals[i];
+                // Preserve the contact depth to first order while sliding vertices
+                // along the surface. Anchor tightly where the hand or arm presses.
+                let tangent = correction - n * correction.dot(n);
+                let mobility = (mask * 3.0).clamp(0.0, 1.0) / (1.0 + 45.0 * contact[i]);
+                let shift = (points[i] - loaded[i] + tangent * (0.55 * mobility / total.max(1.0)))
+                    .clamp_length_max(0.024 * mobility);
+                next[i] = loaded[i] + shift;
+            }
+            points.copy_from_slice(&next);
+        }
+    }
+}
+
+struct ChestGravity {
+    weights: Vec<f32>,
+    strength: f32,
+    travel: f32,
+}
+
+impl ChestGravity {
+    fn new(rig: &ImportedRig, surface: &Surface) -> Self {
+        let target = rig.chest_softness(&rig.retarget(), &surface.rest);
+        let mut weights = target.clone();
+        // Relax the displacement field on connected material edges. Keep the
+        // chest wall pinned and retain a broad load over the mobile surface.
+        let mut edges = vec![Vec::new(); weights.len()];
+        for face in surface.faces() {
+            for (&i, &j) in face.iter().zip(face.iter().cycle().skip(1)) {
+                let k = 1.0
+                    / surface.rest[i]
+                        .distance_squared(surface.rest[j])
+                        .max(0.0001);
+                edges[i].push((j, k));
+                edges[j].push((i, k));
+            }
+        }
+        let mut next = weights.clone();
+        for _ in 0..32 {
+            for (i, w) in target.iter().enumerate().filter(|(_, w)| **w > 0.0) {
+                let (sum, k) = edges[i].iter().fold((0.0, 0.0), |(sum, k), &(j, a)| {
+                    (sum + a * weights[j], k + a)
+                });
+                if k > 0.0 {
+                    next[i] = 0.965 * sum / k + 0.035 * w;
+                }
+            }
+            std::mem::swap(&mut weights, &mut next);
+        }
+        let (lo, hi) = surface
+            .rest
+            .iter()
+            .map(|p| p.y)
+            .fold((f32::INFINITY, f32::NEG_INFINITY), |(lo, hi), y| {
+                (lo.min(y), hi.max(y))
+            });
+        Self {
+            weights,
+            strength: 0.55,
+            travel: (hi - lo).clamp(0.0, 5.0) * 0.016,
+        }
+    }
+
+    fn apply(&self, points: &mut [Vec3]) {
+        for (p, &w) in points.iter_mut().zip(&self.weights) {
+            p.y -= self.travel * self.strength * w;
+        }
+    }
+}
+
+include!("pose_paint.rs");
+include!("polygon_view.rs");
+struct Model {
+    paint: PosePaint,
+    adaptive: bool,
+    bindings: Vec<Option<(usize, usize, f32)>>,
+    breasts: [Option<usize>; 2],
+    gravity: ChestGravity,
+    contact: Option<Contact>,
+    leg_contact: BodyContact,
+    arms: [Option<usize>; 4],
+    skin: Option<SkinLayer>,
+    rig: ImportedRig,
+    surface: Surface,
+    mesh: BodyMesh,
+    mask: Vec<f32>,
+    offsets: Vec<Vec3>,
+    joint: Option<usize>,
+}
+
+impl Model {
+    fn copy_pose(&mut self, old: &Model) {
+        self.offsets.clone_from(&old.offsets);
+        self.joint = old.joint;
+        self.gravity.strength = old.gravity.strength;
+        self.leg_contact.chest_pressure = old.leg_contact.chest_pressure;
+        self.leg_contact.repulsion = old.leg_contact.repulsion;
+        self.adaptive = old.adaptive;
+        self.rig.preserve_volume = old.rig.preserve_volume;
+        self.set_skin(old.skin.is_some());
+        self.pose();
+    }
+    fn author_surface(&self) -> Surface {
+        if self.rig.appearance.author_faces.is_empty() {
+            return self.surface.clone();
+        }
+        Surface {
+            rest: self.surface.rest.clone(),
+            quads: Vec::new(),
+            body_faces: self.rig.appearance.author_faces.clone(),
+        }
+    }
+    fn set_skin(&mut self, enabled: bool) {
+        self.skin = enabled.then(|| SkinLayer {
+            normals: crate::dynamic_normals::DynamicNormals::new(&self.surface),
+            joints: self.rig.retarget(),
+            zones: Vec::new(),
+        });
+    }
+
+    fn advance_skin(&mut self, elapsed: f32) -> bool {
+        let Some(layer) = &mut self.skin else {
+            return false;
+        };
+        let changed = layer
+            .normals
+            .advance(&Default::default(), &self.mask, elapsed);
+        self.mesh.apply_dsn(&self.surface, &layer.normals.samples);
+        changed
+    }
+
+    fn posed_body(&mut self) -> Vec<Vec3> {
+        let mut points = self.surface_with_drivers();
+        if self
+            .arms
+            .iter()
+            .flatten()
+            .any(|&id| self.offsets[id].length_squared() > 1e-8)
+        {
+            self.leg_contact.separate_chest(&self.surface, &mut points);
+        }
+        points
+    }
+
+    fn surface_with_drivers(&mut self) -> Vec<Vec3> {
+        let mut p = self.base_body();
+        if !self.paint.layers[0].drivers.is_empty() {
+            let offsets = self.paint.offsets(&self.rig, 0, p.len());
+            for (v, d) in p.iter_mut().zip(offsets) {
+                *v += d;
+            }
+        }
+        p
+    }
+    fn base_body(&mut self) -> Vec<Vec3> {
+        let girdle = self.rig.shoulder_girdle_offsets(self.arms, &self.offsets);
+        let requested = girdle.as_deref().unwrap_or(&self.offsets);
+        let mut before = self.rig.evaluate(None, 0.0, requested);
+        let mut center = Vec3::ZERO;
+        let mut weight = 0.0;
+        for (&p, &w) in self.surface.rest.iter().zip(&self.gravity.weights) {
+            center += p * w;
+            weight += w;
+        }
+        let corrected = (weight > 0.0
+            && self
+                .arms
+                .iter()
+                .flatten()
+                .any(|&i| self.offsets[i].length_squared() > 1e-8))
+        .then(|| {
+            self.rig.rib_contact_offsets(
+                requested,
+                center / weight,
+                &before,
+                &self.leg_contact.chest,
+            )
+        })
+        .flatten();
+        let offsets = corrected.as_deref().unwrap_or(requested);
+        if corrected.is_some() {
+            before = self.rig.evaluate(None, 0.0, offsets);
+        }
+        self.gravity.apply(&mut before);
+        let mut p = before.clone();
+        self.leg_contact.apply(&self.surface, &mut p);
+        // Read load from the posed mesh and the contact displacement field.
+        if self.adaptive && p != before && self.breasts.iter().any(Option::is_some) {
+            let mut corrections = Vec::new();
+            corrections.resize(p.len(), None);
+            for (i, entry) in self.bindings.iter().enumerate() {
+                let Some((child, parent, fraction)) = *entry else {
+                    continue;
+                };
+                let delta = p[i] - before[i];
+                let mut sum = 0.0;
+                let mut total = 0.0;
+                let mut load = 0.0_f32;
+                for &j in &self.leg_contact.neighbors[i] {
+                    let Some((_, _, other)) = self.bindings[j] else {
+                        continue;
+                    };
+                    if self.leg_contact.chest[j].0 != self.leg_contact.chest[i].0 {
+                        continue;
+                    }
+                    let length = self.surface.rest[i]
+                        .distance(self.surface.rest[j])
+                        .max(0.008);
+                    let strain = (before[i].distance(before[j]) / length - 1.0).abs();
+                    let pressure_gradient = (delta - (p[j] - before[j])).length() / length;
+                    load = load.max(strain + pressure_gradient);
+                    sum += other / length;
+                    total += 1.0 / length;
+                }
+                let t = ((load - 0.04) / 0.24).clamp(0.0, 1.0);
+                if total > 0.0 && t > 0.0 {
+                    let change = (sum / total - fraction) * 0.8 * t * t * (3.0 - 2.0 * t);
+                    if change.abs() > 1e-5 {
+                        corrections[i] = Some((child, parent, fraction + change));
+                    }
+                }
+            }
+            if corrections.iter().any(Option::is_some) {
+                p = self
+                    .rig
+                    .evaluate_weighted(None, 0.0, offsets, None, &[], &corrections);
+                self.gravity.apply(&mut p);
+                self.leg_contact.apply(&self.surface, &mut p);
+            }
+        }
+        p
+    }
+
+    fn pose(&mut self) {
+        let positions = self.posed_body();
+        if let Some(c) = &mut self.contact {
+            c.sim.set_imported_support(positions.clone());
+            c.sim.reset();
+            c.active = false;
+            c.grab = None;
+            c.accumulator = 0.0;
+        }
+        if let Some(layer) = &mut self.skin {
+            self.rig
+                .animation_fold_zones(&layer.joints, &positions, &mut layer.zones);
+            layer.normals.measure(
+                &self.surface,
+                &positions,
+                &Default::default(),
+                &self.mask,
+                1.0,
+            );
+            layer.normals.restrict_animated_folds(&layer.zones);
+        }
+        self.mesh
+            .update(&self.surface, &positions, &self.gravity.weights, false);
+        self.paint
+            .shade(&self.rig, &self.surface, &mut self.mesh, &positions);
+    }
+}
+
+pub struct Viewer {
+    level: usize,
+    alternate: Option<Model>,
+    renderer: RenderState,
+    model: Option<Model>,
+    camera: Camera,
+    path: String,
+    loaded_path: Option<std::path::PathBuf>,
+    show_chest_mask: bool,
+    show_polygon_strain: bool,
+    polygon_layout: Option<PolygonLayout>,
+    error: String,
+    tool: TouchTool,
+    radius: f32,
+}
+
+impl Viewer {
+    pub fn new(cc: &eframe::CreationContext<'_>, path: &Path) -> Self {
+        cc.egui_ctx.style_mut(|style| {
+            style.spacing.item_spacing = egui::vec2(8.0, 7.0);
+            style.spacing.button_padding = egui::vec2(9.0, 4.0);
+            style.spacing.slider_width = 112.0;
+            style.visuals.panel_fill = egui::Color32::from_rgb(33, 39, 48);
+            style.visuals.extreme_bg_color = egui::Color32::from_rgb(22, 27, 34);
+            style.visuals.selection.bg_fill = egui::Color32::from_rgb(38, 103, 109);
+            style.visuals.widgets.active.bg_fill = egui::Color32::from_rgb(45, 116, 118);
+        });
+        let mut viewer = Self {
+            level: 0,
+            alternate: None,
+            renderer: cc.wgpu_render_state.clone().expect("wgpu renderer"),
+            model: None,
+            loaded_path: None,
+            show_chest_mask: false,
+            show_polygon_strain: false,
+            polygon_layout: None,
+            camera: Camera::for_body(),
+            path: path.to_string_lossy().into_owned(),
+            error: String::new(),
+            tool: TouchTool::Camera,
+            radius: 0.19,
+        };
+        viewer.open(&cc.egui_ctx);
+        viewer
+    }
+
+    fn open(&mut self, ctx: &egui::Context) {
+        self.load_level(ctx, 0, false);
+    }
+
+    fn load_level(&mut self, ctx: &egui::Context, level: usize, switch: bool) {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let base = root.join("../женские тела/жт скелет KTF.glb");
+        let draft = Path::new(self.path.trim().trim_matches('"'));
+        let path = if switch {
+            self.loaded_path.as_deref().unwrap_or(draft)
+        } else {
+            draft
+        };
+        let prepared = path
+            .canonicalize()
+            .ok()
+            .zip(base.canonicalize().ok())
+            .is_some_and(|(a, b)| a == b);
+        if switch && self.alternate.is_some() {
+            std::mem::swap(&mut self.model, &mut self.alternate);
+            let old = self.alternate.as_ref().unwrap();
+            let new = self.model.as_mut().unwrap();
+            new.copy_pose(old);
+            render::init(&self.renderer, &new.mesh.vertices, &new.mesh.indices);
+            render::set_imported_materials(&self.renderer, &new.rig.appearance);
+            self.polygon_layout = None;
+            self.level = level;
+            self.error.clear();
+            return;
+        }
+        let source = if level == 1 && prepared {
+            base.with_file_name("жт скелет KTF Detail.glb")
+        } else {
+            path.to_owned()
+        };
+        let result = ImportedRig::load(&source).and_then(|(mut rig, surface)| {
+            if prepared {
+                let tagged = root.join(format!("work/quad-levels/level{level}.glb"));
+                let (tags, other) = ImportedRig::load(&tagged)?;
+                // Preserve the original vertex IDs (including existing saved strokes).
+                let key = |v: Vec3| v.to_array().map(f32::to_bits);
+                let mut ids = std::collections::HashMap::new();
+                for (i, &p) in surface.rest.iter().enumerate() {
+                    ids.insert(key(p), i);
+                }
+                for face in tags.appearance.author_faces {
+                    let mapped: Result<Vec<_>, _> = face
+                        .iter()
+                        .map(|&v| {
+                            ids.get(&key(other.rest[v]))
+                                .copied()
+                                .ok_or("Polygon cage differs from model")
+                        })
+                        .collect();
+                    rig.appearance.author_faces.push(mapped?.into_boxed_slice());
+                }
+                if rig.appearance.author_faces.is_empty() {
+                    return Err("Нет исходной полигональной сетки".into());
+                }
+                rig.name = "жт скелет KTF.glb".into();
+            }
+            Ok((rig, surface))
+        });
+        let (rig, surface) = match result {
+            Ok(pair) => pair,
+            Err(e) => {
+                self.error = e;
+                return;
+            }
+        };
+        let limit = self.renderer.device.limits().max_buffer_size;
+        let faces = surface.body_faces.len() as u64;
+        if faces * 4 * std::mem::size_of::<crate::microstructure::Vertex>() as u64 > limit
+            || faces * 36 > limit
+        {
+            self.error = "Модель превышает лимит видеобуфера".into();
+            return;
+        }
+        let mask = vec![0.0; surface.rest.len()];
+        let mut mesh = BodyMesh::new(&surface, &mask);
+        mesh.set_imported_uv(&rig.appearance.face_uv);
+        let mut model = Model {
+            paint: PosePaint::default(),
+            adaptive: true,
+            bindings: rig.tissue_bindings(rig.breast_joints()),
+            breasts: rig.breast_joints(),
+            gravity: ChestGravity::new(&rig, &surface),
+            leg_contact: BodyContact::new(&rig, &surface),
+            arms: arm_joints(&rig),
+            contact: None,
+            skin: None,
+            joint: rig.joint_ids.first().copied(),
+            offsets: vec![Vec3::ZERO; rig.node_count()],
+            rig,
+            surface,
+            mask,
+            mesh,
+        };
+        model.paint.bind(&model.rig, &model.surface);
+        if !switch {
+            model.pose();
+            self.loaded_path = Some(path.to_owned());
+        }
+        ctx.send_viewport_cmd(egui::ViewportCommand::Title(format!(
+            "KTF — Импорт модели — {}",
+            model.rig.name
+        )));
+        if switch {
+            if let Some(old) = &self.model {
+                model.copy_pose(old);
+            }
+            self.alternate = self.model.take();
+        } else {
+            self.alternate = None;
+            self.camera = Camera::for_body();
+        }
+        self.level = level;
+        render::init(&self.renderer, &model.mesh.vertices, &model.mesh.indices);
+        render::set_imported_materials(&self.renderer, &model.rig.appearance);
+        self.polygon_layout = None;
+        self.model = Some(model);
+        self.error.clear();
+    }
+}
+
+impl eframe::App for Viewer {
+    fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
+        if let Some(path) = ctx.input(|i| i.raw.dropped_files.iter().find_map(|f| f.path.clone())) {
+            self.path = path.to_string_lossy().into_owned();
+            self.open(ctx);
+        }
+        let mut changed = false;
+        let mut refresh_colors = false;
+        egui::SidePanel::left("import_controls")
+            .default_width(304.0)
+            .show(ctx, |ui| {
+                egui::ScrollArea::vertical().show(ui, |ui| {
+                    ui.heading("Модель");
+                    egui::CollapsingHeader::new("Открыть другой файл")
+                        .default_open(self.model.is_none())
+                        .show(ui, |ui| {
+                            ui.label("Путь к FBX, GLB или glTF");
+                            ui.text_edit_singleline(&mut self.path);
+                            if ui.button("Открыть модель").clicked() {
+                                self.open(ctx);
+                            }
+                        });
+                    if self
+                        .model
+                        .as_ref()
+                        .is_some_and(|m| !m.rig.appearance.author_faces.is_empty())
+                    {
+                        ui.horizontal(|ui| {
+                            ui.label("Подразделение");
+                            for level in 0..=1 {
+                                if ui
+                                    .selectable_label(self.level == level, level.to_string())
+                                    .clicked()
+                                    && self.level != level
+                                {
+                                    self.load_level(ctx, level, true);
+                                }
+                            }
+                        });
+                    }
+                    if !self.error.is_empty() {
+                        ui.colored_label(egui::Color32::LIGHT_RED, &self.error);
+                    }
+                    let Some(model) = &mut self.model else {
+                        return;
+                    };
+                    ui.separator();
+                    ui.strong(&model.rig.name);
+                    if !model.rig.appearance.author_faces.is_empty() {
+                        let f = &model.rig.appearance.author_faces;
+                        let q = f.iter().filter(|v| v.len() == 4).count();
+                        ui.label(format!("Квадов: {q} · Других граней: {}", f.len() - q));
+                    } else {
+                        ui.label(format!(
+                            "Костей: {} · Треугольников: {}",
+                            model.rig.joint_ids.len(),
+                            model.surface.body_faces.len()
+                        ));
+                    }
+                    for warning in &model.rig.appearance.warnings {
+                        ui.label(warning);
+                    }
+                    ui.separator();
+                    refresh_colors = ui
+                        .checkbox(&mut self.show_polygon_strain, "Деформация полигонов")
+                        .changed();
+                    if self.show_polygon_strain {
+                        ui.horizontal(|ui| {
+                            ui.colored_label(egui::Color32::LIGHT_BLUE, "Сжатие");
+                            ui.label("Без изменения");
+                            ui.colored_label(egui::Color32::LIGHT_RED, "Растяжение");
+                        });
+                    }
+                    ui.strong("Инструменты");
+                    ui.horizontal(|ui| {
+                        ui.selectable_value(&mut self.tool, TouchTool::Camera, "Обзор");
+                        ui.selectable_value(&mut self.tool, TouchTool::Pinch, "Щипок");
+                        ui.selectable_value(&mut self.tool, TouchTool::Press, "Нажать");
+                    });
+                    ui.selectable_value(&mut self.tool, TouchTool::Driver, "Driver-кисть");
+                    if self.tool == TouchTool::Driver {
+                        changed |= model.paint.panel(ui);
+                    }
+                    if matches!(self.tool, TouchTool::Pinch | TouchTool::Press) {
+                        ui.label("ЛКМ — воздействие, ПКМ — поворот");
+                        ui.add(egui::Slider::new(&mut self.radius, 0.08..=0.40).text("Радиус"));
+                    }
+                    if let Some(joint) = model.joint {
+                        changed |= ui
+                            .checkbox(&mut model.rig.preserve_volume, "Сохранение объёма")
+                            .changed();
+                        let mut enabled = model.skin.is_some();
+                        if ui
+                            .checkbox(&mut enabled, "Складки кожи при сгибе")
+                            .changed()
+                        {
+                            model.set_skin(enabled);
+                            changed = true;
+                        }
+                        if model.breasts.iter().any(Option::is_some) {
+                            changed |= ui
+                                .checkbox(&mut model.adaptive, "Адаптивные веса груди")
+                                .changed();
+                            ui.horizontal(|ui| {
+                                ui.label("Грудь");
+                                for (name, id) in ["Правая", "Левая"].into_iter().zip(model.breasts)
+                                {
+                                    if ui
+                                        .add_enabled(
+                                            id.is_some(),
+                                            egui::Button::new(name).selected(model.joint == id),
+                                        )
+                                        .clicked()
+                                    {
+                                        model.joint = id;
+                                    }
+                                }
+                            });
+                        }
+                        for (side, ids) in [
+                            ("Левая рука", &model.arms[..2]),
+                            ("Правая рука", &model.arms[2..]),
+                        ] {
+                            ui.horizontal(|ui| {
+                                ui.label(side);
+                                for (label, &id) in ["Плечо", "Локоть"].into_iter().zip(ids)
+                                {
+                                    if ui
+                                        .add_enabled(
+                                            id.is_some(),
+                                            egui::Button::new(label).selected(model.joint == id),
+                                        )
+                                        .clicked()
+                                    {
+                                        model.joint = id;
+                                    }
+                                }
+                            });
+                        }
+                        changed |= ui
+                            .add(
+                                egui::Slider::new(&mut model.gravity.strength, 0.0..=1.0)
+                                    .text("Провисание груди"),
+                            )
+                            .changed();
+                        if model.gravity.weights.iter().any(|&w| w > 0.0) {
+                            changed |= ui
+                                .add(
+                                    egui::Slider::new(
+                                        &mut model.leg_contact.chest_pressure,
+                                        0.0..=2.0,
+                                    )
+                                    .text("Податливость груди"),
+                                )
+                                .changed();
+                            ui.horizontal(|ui| {
+                                ui.label("Отталкивание");
+                                for (value, label) in [(0.0, "0"), (0.2, "0,2"), (0.5, "0,5")] {
+                                    changed |= ui.selectable_value(&mut model.leg_contact.repulsion, value, label)
+                                        .on_hover_text("Сила дополнительной коррекции пересечений руки и груди")
+                                        .changed();
+                                }
+                            });
+                            ui.checkbox(&mut self.show_chest_mask, "Показать маску груди");
+                        }
+                        egui::ComboBox::from_label("Кость")
+                            .selected_text(model.rig.joint_label(model.joint.unwrap_or(joint)))
+                            .show_ui(ui, |ui| {
+                                for &id in &model.rig.joint_ids {
+                                    ui.selectable_value(
+                                        &mut model.joint,
+                                        Some(id),
+                                        model.rig.joint_label(id),
+                                    );
+                                }
+                            });
+                        let offset = &mut model.offsets[model.joint.unwrap()];
+                        for (axis, value) in [
+                            ("X", &mut offset.x),
+                            ("Y", &mut offset.y),
+                            ("Z", &mut offset.z),
+                        ] {
+                            changed |= ui
+                                .add(
+                                    egui::Slider::new(value, -180.0..=180.0)
+                                        .text(axis)
+                                        .suffix("°"),
+                                )
+                                .changed();
+                        }
+                        if ui.button("Сбросить позу").clicked() {
+                            model.offsets.fill(Vec3::ZERO);
+                            changed = true;
+                        }
+                    }
+                });
+            });
+        egui::CentralPanel::default().show(ctx, |ui| {
+            let Some(model) = &mut self.model else {
+                return;
+            };
+            let (rect, response) = ui.allocate_exact_size(ui.available_size(), egui::Sense::drag());
+            if rect.width() < 1.0 || rect.height() < 1.0 {
+                return;
+            }
+            let delta = response.drag_delta();
+            let delta = Vec2::new(delta.x, delta.y);
+            if response.dragged_by(egui::PointerButton::Middle) {
+                self.camera.pan(delta, rect.height());
+            }
+            if response.dragged_by(egui::PointerButton::Secondary)
+                || (self.tool == TouchTool::Camera
+                    && response.dragged_by(egui::PointerButton::Primary))
+            {
+                self.camera.orbit(delta);
+            }
+            if response.hovered() {
+                self.camera.zoom(ui.input(|i| i.raw_scroll_delta.y));
+            }
+            if changed {
+                model.pose();
+            }
+            let (pressed, held, cursor) = ctx.input(|i| {
+                (
+                    i.pointer.primary_pressed(),
+                    i.focused && i.pointer.primary_down(),
+                    i.pointer.interact_pos(),
+                )
+            });
+            if self.tool == TouchTool::Driver {
+                let escape = ctx.input(|i| i.key_pressed(egui::Key::Escape) || !i.focused);
+                let force = model.paint.read_pressure(ctx);
+                if pressed && response.hovered() && model.paint.stroke.is_none() {
+                    if let Some(pos) = cursor {
+                        let eye = self.camera.position();
+                        let ray = self.camera.ray(
+                            Vec2::new(
+                                (pos.x - rect.left()) / rect.width(),
+                                (pos.y - rect.top()) / rect.height(),
+                            ),
+                            rect.aspect_ratio(),
+                        );
+                        model.start_paint(eye, ray);
+                    }
+                }
+                if model.paint.stroke.is_some() {
+                    if escape || !held {
+                        model.finish_paint(!escape);
+                        changed = true;
+                    } else if let Some(pos) = cursor {
+                        let eye = self.camera.position();
+                        let ray = self.camera.ray(
+                            Vec2::new(
+                                (pos.x - rect.left()) / rect.width(),
+                                (pos.y - rect.top()) / rect.height(),
+                            ),
+                            rect.aspect_ratio(),
+                        );
+                        model.preview_paint(eye, ray, force, ctx.input(|i| i.stable_dt));
+                        changed = true;
+                        ctx.request_repaint();
+                    }
+                }
+            } else if model.paint.stroke.is_some() {
+                model.finish_paint(false);
+                changed = true;
+            }
+            if matches!(self.tool, TouchTool::Pinch | TouchTool::Press)
+                && pressed
+                && response.hovered()
+                && model.contact.is_none()
+            {
+                let mut sim = crate::physics::Simulation::imported(model.author_surface());
+                sim.set_subcutaneous(model.rig.subcutaneous_map(&model.surface.rest));
+                sim.set_imported_support(model.posed_body());
+                sim.reset();
+                model.contact = Some(Contact {
+                    sim,
+                    grab: None,
+                    origin: Vec3::ZERO,
+                    plane_normal: Vec3::Z,
+                    active: false,
+                    accumulator: 0.0,
+                });
+            }
+            if let Some(c) = &mut model.contact {
+                if !held || self.tool == TouchTool::Camera {
+                    c.grab = None;
+                }
+                if let Some(pos) = cursor {
+                    let eye = self.camera.position();
+                    let ray = self.camera.ray(
+                        Vec2::new(
+                            (pos.x - rect.left()) / rect.width(),
+                            (pos.y - rect.top()) / rect.height(),
+                        ),
+                        rect.aspect_ratio(),
+                    );
+                    if matches!(self.tool, TouchTool::Pinch | TouchTool::Press)
+                        && pressed
+                        && response.hovered()
+                    {
+                        if let Some(hit) = c.sim.pick(eye, ray) {
+                            c.origin = hit.point;
+                            c.plane_normal = -ray;
+                            let grab = c.sim.grab(hit, self.radius, self.tool == TouchTool::Pinch);
+                            c.grab = Some(grab);
+                            c.active = true;
+                        }
+                    }
+                    if let Some(g) = &mut c.grab {
+                        if let Some(p) =
+                            crate::camera::plane_intersection(eye, ray, c.origin, c.plane_normal)
+                        {
+                            let offset = (p - c.origin).clamp_length_max(self.radius);
+                            let slide = offset - g.normal * offset.dot(g.normal);
+                            g.set_draw_direction(slide);
+                            g.target = match self.tool {
+                                TouchTool::Pinch => {
+                                    c.origin + slide + g.normal * (0.04 + slide.length() * 0.65)
+                                }
+                                TouchTool::Press => {
+                                    c.origin
+                                        - g.normal * (self.radius * 0.32 + offset.length() * 0.4)
+                                }
+                                TouchTool::Camera | TouchTool::Driver => c.origin,
+                            };
+                        }
+                    }
+                }
+                if c.active {
+                    c.advance(ctx.input(|i| i.stable_dt));
+                    model.mesh.update(
+                        &model.surface,
+                        c.sim.deformation_output().positions,
+                        &model.gravity.weights,
+                        false,
+                    );
+                    model.paint.shade(
+                        &model.rig,
+                        &model.surface,
+                        &mut model.mesh,
+                        &c.sim.positions,
+                    );
+                    if let Some(layer) = &mut model.skin {
+                        layer.normals.measure(
+                            &model.surface,
+                            &c.sim.positions,
+                            &Default::default(),
+                            &model.mask,
+                            1.0,
+                        );
+                        let zones: Vec<_> = layer
+                            .zones
+                            .iter()
+                            .zip(c.sim.positions.iter().zip(c.sim.skin_support()))
+                            .map(|(&zone, (p, s))| zone.max((p.distance(*s) / 0.016).min(1.0)))
+                            .collect();
+                        layer.normals.restrict_animated_folds(&zones);
+                    }
+                    changed = true;
+                    if c.active {
+                        ctx.request_repaint();
+                    }
+                }
+            }
+            let pending = model.skin.as_ref().is_some_and(|s| s.normals.pending);
+            if changed || pending {
+                changed |= model.advance_skin(ctx.input(|i| i.stable_dt));
+                if model.skin.as_ref().is_some_and(|s| s.normals.pending) {
+                    ctx.request_repaint();
+                }
+            }
+            let layout_missing = self.polygon_layout.is_none();
+            let diagnostic =
+                if self.show_polygon_strain && (changed || refresh_colors || layout_missing) {
+                    let layout = self.polygon_layout.get_or_insert_with(|| {
+                        PolygonLayout::new(&model.surface, &model.rig.appearance.author_faces)
+                    });
+                    Some(layout.color(&model.mesh.vertices))
+                } else {
+                    None
+                };
+            let upload = diagnostic
+                .as_deref()
+                .or_else(|| (changed || refresh_colors).then_some(model.mesh.vertices.as_slice()));
+            render::draw(
+                ui.painter(),
+                rect,
+                upload,
+                self.camera.view_projection(rect.aspect_ratio()),
+                self.camera.position(),
+                render::Display {
+                    body: true,
+                    grid: self.show_polygon_strain,
+                    mask: self.show_chest_mask,
+                    relief: false,
+                    normal_map: model.rig.appearance.reference_normal,
+                    animated_folds: model.skin.is_some(),
+                    folds_only: model.skin.is_some(),
+                    dsn: model.skin.is_some(),
+                    strain: false,
+                    polygon_strain: self.show_polygon_strain,
+                    lighting: render::SkinLighting {
+                        scattering: false,
+                        ..Default::default()
+                    },
+                },
+            );
+            if self.tool == TouchTool::Driver
+                && (response.hovered() || model.paint.stroke.is_some())
+            {
+                if let Some(pos) = ctx.pointer_latest_pos().filter(|p| rect.contains(*p)) {
+                    model.paint.cursor(ui, &self.camera, rect, pos, &model.mesh);
+                }
+            }
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::motion::JointRole;
+
+    #[test]
+    #[ignore = "requires KTF_CONTACT_MODEL"]
+    fn hard_arm_contact_keeps_the_final_mesh_separated() {
+        let path = std::path::PathBuf::from(std::env::var_os("KTF_CONTACT_MODEL").unwrap())
+            .with_file_name("жт скелет KTF.glb");
+        let (rig, surface) = ImportedRig::load(&path).unwrap();
+        let mask = vec![0.0; surface.rest.len()];
+        let mut model = Model {
+            paint: PosePaint::default(),
+            adaptive: true,
+            bindings: rig.tissue_bindings(rig.breast_joints()),
+            breasts: rig.breast_joints(),
+            gravity: ChestGravity::new(&rig, &surface),
+            leg_contact: BodyContact::new(&rig, &surface),
+            arms: arm_joints(&rig),
+            contact: None,
+            skin: None,
+            joint: None,
+            offsets: vec![Vec3::ZERO; rig.node_count()],
+            mesh: BodyMesh::new(&surface, &mask),
+            mask,
+            rig,
+            surface,
+        };
+        let shoulder = model.arms[0].unwrap();
+        let rest = model.posed_body();
+        assert!(!model.leg_contact.crosses_chest(&model.surface, &rest));
+        let mut confirmed = 0;
+        for angle in [65., 80., 90., 100., 115.] {
+            let request = Vec3::new(angle, 0., -angle * 0.5);
+            model.offsets[shoulder] = request;
+            let unconstrained = model.surface_with_drivers();
+            let crosses = model
+                .leg_contact
+                .crosses_chest(&model.surface, &unconstrained);
+            if angle == 100.0 {
+                for strength in [0.0, 0.2, 0.5, 1.0] {
+                    model.leg_contact.repulsion = strength;
+                    let points = model.posed_body();
+                    let peak = points
+                        .iter()
+                        .zip(&unconstrained)
+                        .map(|(a, b)| a.distance(*b))
+                        .fold(0.0, f32::max);
+                    let intersects = model.leg_contact.crosses_chest(&model.surface, &points);
+                    println!("repulsion {strength}: peak {peak:.5}; crossing {intersects}");
+                    if strength == 0.0 {
+                        assert!(points == unconstrained);
+                    }
+                }
+                model.leg_contact.repulsion = 0.2;
+            }
+            if angle == 80.0 {
+                let mut shell = unconstrained.clone();
+                let count = crate::tissue_solver::solve_imported_contact(
+                    &model.surface.rest,
+                    &mut shell,
+                    &model.leg_contact.chest_faces,
+                    &model.leg_contact.triangles,
+                    0.2,
+                );
+                assert!(count > 0 && shell != unconstrained);
+                println!("imported shell active constraints: {count}");
+            }
+            let requested_pose = model.rig.driver_pose();
+            let corrected = model.posed_body();
+            assert_eq!(requested_pose, model.rig.driver_pose());
+            assert_eq!(model.offsets[shoulder], request);
+            assert!(
+                !model.leg_contact.crosses_chest(&model.surface, &corrected),
+                "intersection at {angle}"
+            );
+
+            if crosses {
+                confirmed += 1;
+            }
+            println!("shoulder {angle}: intersection before correction = {crosses}");
+        }
+        assert!(confirmed > 0);
+        model.offsets[shoulder] = Vec3::ZERO;
+        assert!(model.posed_body() == rest);
+        // Reproduce the deep cross-body position from the viewer.
+        let requested = Vec3::new(140.0, 20.0, -60.0);
+        model.offsets[shoulder] = requested;
+        model.rig.evaluate(None, 0.0, &model.offsets);
+        let raw_pose = model.rig.driver_pose();
+        let corrected = model.posed_body();
+        assert_ne!(model.rig.driver_pose(), raw_pose, "rib proxy never engaged");
+        assert_eq!(model.offsets[shoulder], requested);
+        assert!(!model.leg_contact.crosses_chest(&model.surface, &corrected));
+        assert_eq!(model.posed_body(), corrected);
+
+        let (dense_rig, dense) =
+            ImportedRig::load(&path.with_file_name("жт скелет KTF Detail.glb")).unwrap();
+        model.arms = arm_joints(&dense_rig);
+        model.breasts = dense_rig.breast_joints();
+        model.bindings = dense_rig.tissue_bindings(model.breasts);
+        model.offsets = vec![Vec3::ZERO; dense_rig.node_count()];
+        model.offsets[model.arms[0].unwrap()] = Vec3::new(100., 0., -50.);
+        model.gravity = ChestGravity::new(&dense_rig, &dense);
+        model.leg_contact = BodyContact::new(&dense_rig, &dense);
+        model.surface = dense;
+        model.rig = dense_rig;
+        let dense_points = model.posed_body();
+        let dense_crosses = model
+            .leg_contact
+            .crosses_chest(&model.surface, &dense_points);
+        println!("detail shell, strong compression: crossing {dense_crosses}");
+        assert!(!dense_crosses);
+    }
+    #[test]
+    fn driver_brush_respects_pressure_pose_and_relief_layer() {
+        let (rig, surface) = ImportedRig::motion_sample().unwrap();
+        let joint = rig.retarget().joints[JointRole::LeftShin as usize].unwrap();
+        let mask = vec![0.; surface.rest.len()];
+        let mut m = Model {
+            mesh: BodyMesh::new(&surface, &mask),
+            offsets: vec![Vec3::ZERO; rig.node_count()],
+            joint: Some(joint),
+            paint: Default::default(),
+            adaptive: false,
+            bindings: rig.tissue_bindings(rig.breast_joints()),
+            breasts: rig.breast_joints(),
+            gravity: ChestGravity::new(&rig, &surface),
+            leg_contact: BodyContact::new(&rig, &surface),
+            arms: arm_joints(&rig),
+            contact: None,
+            skin: None,
+            mask,
+            surface,
+            rig,
+        };
+        for (i, s) in m.paint.layers.iter_mut().enumerate() {
+            s.bind(&m.surface, i as u64, m.rig.joint_ids.len());
+            s.brush = Brush::Inflate;
+            s.radius = 0.45;
+            s.strength = 1.;
+        }
+        let neutral = m.posed_body();
+        m.offsets[joint].x = 80.;
+        let base = m.posed_body();
+        let front = base.iter().max_by(|a, b| a.z.total_cmp(&b.z)).unwrap();
+        let eye = *front + Vec3::Z * 2.;
+        let ray = -Vec3::Z;
+        let stroke = |m: &mut Model, f| {
+            m.start_paint(eye, ray);
+            assert!(m.paint.stroke.is_some());
+            m.preview_paint(eye, ray, f, 0.04);
+            m.finish_paint(true);
+        };
+        stroke(&mut m, 0.0);
+        assert!(m.paint.layers[0].drivers.is_empty());
+        stroke(&mut m, 0.25);
+        let peak = |p: &[Vec3]| {
+            p.iter()
+                .zip(&base)
+                .map(|(a, b)| a.distance(*b))
+                .fold(0., f32::max)
+        };
+        let low = peak(&m.posed_body());
+        assert!(low > 0.0001);
+        assert!(m.paint.layers[0].undo());
+        stroke(&mut m, 1.);
+        assert!(peak(&m.posed_body()) > low * 2.);
+        m.offsets[joint] = Vec3::ZERO;
+        assert!(neutral == m.posed_body());
+        m.offsets[joint].x = 80.;
+        m.paint.layers[0].undo();
+        m.pose();
+        let normals: Vec<_> = m.mesh.vertices.iter().map(|v| v.normal).collect();
+        m.paint.relief = true;
+        stroke(&mut m, 1.);
+        assert!(base == m.posed_body());
+        assert!(m
+            .mesh
+            .vertices
+            .iter()
+            .zip(normals)
+            .any(|(v, n)| v.normal != n));
+    }
+    #[test]
+    #[ignore = "requires KTF_CONTACT_MODEL"]
+    fn adaptive_tissue_weights_change_loaded_pose_reversibly() {
+        let path = std::path::PathBuf::from(std::env::var_os("KTF_CONTACT_MODEL").unwrap())
+            .with_file_name("жт скелет KTF.glb");
+        let (rig, surface) = ImportedRig::load(&path).unwrap();
+        let mask = vec![0.0; surface.rest.len()];
+        let mut model = Model {
+            paint: PosePaint::default(),
+            adaptive: false,
+            bindings: rig.tissue_bindings(rig.breast_joints()),
+            breasts: rig.breast_joints(),
+            gravity: ChestGravity::new(&rig, &surface),
+            contact: None,
+            leg_contact: BodyContact::new(&rig, &surface),
+            arms: arm_joints(&rig),
+            skin: None,
+            mesh: BodyMesh::new(&surface, &mask),
+            mask,
+            offsets: vec![Vec3::ZERO; rig.node_count()],
+            joint: None,
+            rig,
+            surface,
+        };
+        let rest = model.posed_body();
+        model.adaptive = true;
+        assert!(rest == model.posed_body());
+        let j = model.arms[0].unwrap();
+        let tissue = model.breasts[1].unwrap();
+        model.offsets[tissue].x = 18.0;
+        model.offsets[j] = Vec3::new(80., 0., -40.);
+        model.adaptive = false;
+        let fixed = model.posed_body();
+        model.adaptive = true;
+        let adjusted = model.posed_body();
+        let peak = fixed
+            .iter()
+            .zip(&adjusted)
+            .map(|(a, b)| a.distance(*b))
+            .fold(0.0, f32::max);
+        println!("adaptive vs fixed peak {peak}");
+        assert!(peak > 1e-6 && peak < 0.05);
+        model.adaptive = false;
+        assert!(fixed == model.posed_body());
+        model.offsets[tissue] = Vec3::ZERO;
+        model.offsets[j] = Vec3::ZERO;
+        model.adaptive = true;
+        assert!(rest == model.posed_body());
+    }
+    #[test]
+    #[ignore = "requires KTF_CONTACT_MODEL"]
+    fn authored_breast_driver_moves_the_weighted_surface() {
+        let path = std::env::var_os("KTF_CONTACT_MODEL").unwrap();
+        let (original, _) = ImportedRig::load(std::path::Path::new(&path)).unwrap();
+        assert_eq!(original.breast_joints(), [None, None]);
+        let prepared = std::path::Path::new(&path).with_file_name("жт скелет KTF.glb");
+        let (mut rig, _) = ImportedRig::load(&prepared).unwrap();
+        let [Some(r), Some(l)] = rig.breast_joints() else {
+            panic!("missing breast deform joints")
+        };
+        let base = rig.evaluate(None, 0., &[]);
+        for joint in [r, l] {
+            let p = rig.evaluate_with_drivers(None, 0., &[], None, &[(joint, -0.03)]);
+            let peak = base
+                .iter()
+                .zip(&p)
+                .map(|(a, b)| a.y - b.y)
+                .fold(0.0, f32::max);
+            assert!(peak > 0.01 && peak < 0.0301);
+        }
+        assert_eq!(base, rig.evaluate(None, 0., &[]));
+    }
+    #[test]
+    #[ignore = "requires KTF_CONTACT_MODEL"]
+    fn arm_contact_onset() {
+        let path = std::env::var_os("KTF_CONTACT_MODEL").unwrap();
+        let (mut rig, surface) = ImportedRig::load(std::path::Path::new(&path)).unwrap();
+        let map = rig.retarget();
+        let joint = map.joints[JointRole::LeftUpperArm as usize].unwrap();
+        let contact = BodyContact::new(&rig, &surface);
+        let gravity = ChestGravity::new(&rig, &surface);
+        let mut offset = vec![Vec3::ZERO; rig.node_count()];
+        let mut onset = None;
+        for angle in 0..=85 {
+            offset[joint] = Vec3::new(1., 0., -0.5) * angle as f32;
+            let mut p = rig.evaluate(None, 0., &offset);
+            gravity.apply(&mut p);
+            let mut q = p.clone();
+            contact.apply(&surface, &mut q);
+            let peak = p
+                .iter()
+                .zip(&q)
+                .zip(&contact.chest)
+                .filter(|(_, (_, w))| *w > 0.05)
+                .map(|((a, b), _)| a.distance(*b))
+                .fold(0.0, f32::max);
+            if angle == 0 {
+                assert!(peak < 1e-6);
+            }
+            if peak > 0.0005 {
+                onset = Some(angle);
+                break;
+            }
+        }
+        println!("onset above 0.0005 KTF: {onset:?}");
+        // The narrow contact band first reaches the fixture at 73 degrees.
+        assert!(onset.is_some_and(|a| a <= 73));
+    }
+    #[test]
+    #[ignore = "requires KTF_CONTACT_MODEL"]
+    fn upper_arm_compresses_chest_on_import() {
+        let path = std::env::var_os("KTF_CONTACT_MODEL").unwrap();
+        let (mut rig, surface) = ImportedRig::load(std::path::Path::new(&path)).unwrap();
+        let map = rig.retarget();
+        let chest = rig.chest_softness(&map, &surface.rest);
+        let joint = map.joints[JointRole::LeftUpperArm as usize].unwrap();
+        let contact = BodyContact::new(&rig, &surface);
+        let mut offsets = vec![Vec3::ZERO; rig.node_count()];
+        let mut peak = 0;
+        for axis in [
+            Vec3::Z,
+            Vec3::X,
+            Vec3::Y,
+            Vec3::new(1., 0., 0.5),
+            Vec3::new(0.5, 0., 1.),
+            Vec3::new(-0.5, 0., 1.),
+            Vec3::new(1., 0., -0.5),
+            Vec3::new(0., 0.5, 1.),
+            Vec3::new(0., -0.5, 1.),
+        ] {
+            for angle in [0., 60., 80., 100., -60., -80., -100.] {
+                offsets[joint] = axis * angle;
+                let p = rig.evaluate(None, 0., &offsets);
+                let mut deformed = p.clone();
+                contact.apply(&surface, &mut deformed);
+                if offsets[joint] == Vec3::new(80., 0., -40.) {
+                    let mut rigid_spacing = BodyContact::new(&rig, &surface);
+                    rigid_spacing.relax_chest = false;
+                    let mut unrelaxed = p.clone();
+                    rigid_spacing.apply(&surface, &mut unrelaxed);
+                    let stretch_energy = |positions: &[Vec3]| {
+                        contact
+                            .chest_edges
+                            .iter()
+                            .enumerate()
+                            .flat_map(|(i, edges)| {
+                                let weight = contact.chest[i].1;
+                                let posed = &p;
+                                edges
+                                    .iter()
+                                    .filter(move |&&(j, _)| j > i && weight > 0.0)
+                                    .map(move |&(j, rest)| {
+                                        let initial = posed[i].distance(posed[j]);
+                                        ((positions[i].distance(positions[j]) - initial)
+                                            / rest.max(0.008))
+                                        .powi(2)
+                                            * weight
+                                    })
+                            })
+                            .sum::<f32>()
+                    };
+                    let before_energy = stretch_energy(&unrelaxed);
+                    let after_energy = stretch_energy(&deformed);
+                    println!("chest edge strain energy {before_energy:.5} -> {after_energy:.5}");
+                    assert!(after_energy < before_energy * 0.97);
+                    let limb_peak = p
+                        .iter()
+                        .zip(&deformed)
+                        .zip(&contact.limb_neighbors)
+                        .filter(|(_, edges)| !edges.is_empty())
+                        .map(|((a, b), _)| a.distance(*b))
+                        .fold(0.0, f32::max);
+                    let chest_peak = p
+                        .iter()
+                        .zip(&deformed)
+                        .zip(&chest)
+                        .filter(|(_, w)| **w > 0.3)
+                        .map(|((a, b), _)| a.distance(*b))
+                        .fold(0.0, f32::max);
+                    println!("bilateral contact: arm {limb_peak:.5}, chest {chest_peak:.5}");
+                    assert!(limb_peak > 0.0005 && limb_peak < chest_peak);
+                    let mut softer_contact = BodyContact::new(&rig, &surface);
+                    softer_contact.chest_pressure = 1.8;
+                    let mut softer = p.clone();
+                    softer_contact.apply(&surface, &mut softer);
+                    let displacement = |points: &[Vec3]| {
+                        p.iter()
+                            .zip(points)
+                            .zip(&chest)
+                            .map(|((a, b), w)| a.distance(*b) * w)
+                            .sum::<f32>()
+                    };
+                    assert!(displacement(&softer) > displacement(&deformed) * 1.1);
+                    let mut baseline = BodyContact::new(&rig, &surface);
+                    baseline.chest.fill((0, 0.0));
+                    let mut indented = p.clone();
+                    baseline.apply(&surface, &mut indented);
+                    let mut peaks = [0.0_f32; 2];
+                    for (i, (&a, &b)) in deformed.iter().zip(&indented).enumerate() {
+                        let (side, w) = contact.chest[i];
+                        if w > 0.0 {
+                            peaks[side] = peaks[side].max(a.y - b.y);
+                        }
+                    }
+                    println!("upper chest lift, right/left {peaks:?}");
+                    assert!(peaks[1] > 0.001 && peaks[0] < 1e-6);
+                }
+                let count = p
+                    .iter()
+                    .zip(&deformed)
+                    .zip(&chest)
+                    .filter(|((a, b), w)| **w > 0.12 && a.distance(**b) > 0.001)
+                    .count();
+                if angle == 0. {
+                    assert_eq!(count, 0);
+                }
+                if count > peak {
+                    peak = count;
+                    println!("shoulder {axis:?} {angle}: {count} chest vertices");
+                }
+            }
+        }
+        assert!(peak > 10);
+    }
+    #[test]
+    #[ignore = "requires KTF_CONTACT_MODEL"]
+    fn chest_gravity_is_local_and_reversible_on_import() {
+        let path = std::env::var_os("KTF_CONTACT_MODEL").unwrap();
+        let (mut rig, surface) = ImportedRig::load(std::path::Path::new(&path)).unwrap();
+        let base = rig.evaluate(None, 0.0, &vec![Vec3::ZERO; rig.node_count()]);
+        let mut g = ChestGravity::new(&rig, &surface);
+        let mut posed = base.clone();
+        g.apply(&mut posed);
+        let mut peak = 0.0_f32;
+        let mut changed = 0;
+        for ((a, b), w) in base.iter().zip(&posed).zip(&g.weights) {
+            assert_eq!((a.x, a.z), (b.x, b.z));
+            if *w == 0.0 {
+                assert_eq!(a, b);
+            }
+            if a.y > b.y {
+                changed += 1;
+            }
+            peak = peak.max(a.y - b.y);
+        }
+        assert!(peak > 0.001 && peak <= g.travel * g.strength + 1e-6);
+        println!("chest gravity: {changed} vertices, peak {peak:.5} KTF units");
+        g.strength = 0.0;
+        let mut neutral = base.clone();
+        g.apply(&mut neutral);
+        assert_eq!(neutral, base);
+    }
+    #[test]
+    #[ignore = "requires KTF_CONTACT_MODEL FBX fixture"]
+    fn imported_leg_contact_pose_sweep() {
+        let path = std::env::var_os("KTF_CONTACT_MODEL").unwrap();
+        let (mut rig, surface) = ImportedRig::load(std::path::Path::new(&path)).unwrap();
+        assert!(arm_joints(&rig).iter().all(Option::is_some));
+        let contact = BodyContact::new(&rig, &surface);
+        let j = rig.retarget().joints[JointRole::LeftShin as usize].unwrap();
+        let mut offsets = vec![Vec3::ZERO; rig.node_count()];
+        let mut peak = 0;
+        for angle in [0., 90., 120., 140., 155., 165., 0.] {
+            offsets[j].x = angle;
+            let p = rig.evaluate(None, 0., &offsets);
+            let mut compressed = p.clone();
+            contact.apply(&surface, &mut compressed);
+            let count = p
+                .iter()
+                .zip(&compressed)
+                .filter(|(a, b)| a.distance_squared(**b) > 1e-10)
+                .count();
+            println!("knee {angle}: {count} displaced vertices");
+            if angle == 0. {
+                assert_eq!(count, 0);
+            }
+            peak = peak.max(count);
+        }
+        assert!(peak > 0);
+    }
+    #[test]
+    fn bent_knee_skin_layer_preserves_every_render_position() {
+        let (rig, surface) = ImportedRig::motion_sample().unwrap();
+        let joint = rig.retarget().joints[JointRole::LeftShin as usize].unwrap();
+        let mask = vec![0.0; surface.rest.len()];
+        let mut model = Model {
+            mesh: BodyMesh::new(&surface, &mask),
+            offsets: vec![Vec3::ZERO; rig.node_count()],
+            joint: Some(joint),
+            paint: PosePaint::default(),
+            adaptive: true,
+            bindings: rig.tissue_bindings(rig.breast_joints()),
+            breasts: rig.breast_joints(),
+            gravity: ChestGravity::new(&rig, &surface),
+            leg_contact: BodyContact::new(&rig, &surface),
+            arms: arm_joints(&rig),
+            contact: None,
+            skin: None,
+            mask,
+            surface,
+            rig,
+        };
+        model.offsets[joint].x = 90.0;
+        model.pose();
+        let reference: Vec<_> = model.mesh.vertices.iter().map(|v| v.position).collect();
+        model.set_skin(true);
+        model.pose();
+        for _ in 0..30 {
+            model.advance_skin(1.0 / 60.0);
+        }
+        assert!(model
+            .skin
+            .as_ref()
+            .unwrap()
+            .normals
+            .samples
+            .iter()
+            .any(|s| s.pack(Vec3::ZERO).strain[0] != [0; 4]));
+        assert!(model
+            .mesh
+            .vertices
+            .iter()
+            .map(|v| v.position)
+            .eq(reference.iter().copied()));
+        model.set_skin(false);
+        model.pose();
+        assert!(model.mesh.vertices.iter().map(|v| v.position).eq(reference));
+    }
+}

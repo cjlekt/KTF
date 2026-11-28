@@ -1,0 +1,124 @@
+mod app;
+mod body_mesh;
+mod camera;
+mod data;
+mod dynamic_normals;
+mod imported_rig;
+mod microstructure;
+mod model_view;
+mod motion;
+mod physics;
+mod render;
+mod rig;
+mod sculpt;
+mod skin_optics;
+mod strain;
+mod tissue_solver;
+mod video_study;
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let mut args = std::env::args_os().skip(1).peekable();
+    if args.next_if(|arg| arg == "--physics-probe").is_some() {
+        if args.next().is_some() {
+            return Err("Usage: ktf --physics-probe".into());
+        }
+        let started = std::time::Instant::now();
+        let (volume, penetration, expansion) = tissue_solver::press_probe()?;
+        let press_ms = started.elapsed().as_secs_f64() * 1000.0;
+        let (core_volume, core_penetration) = tissue_solver::rigid_core_probe()?;
+        let shell = tissue_solver::shell_probe()?;
+        let (impact, unconstrained, solved) = tissue_solver::swept_contact_probe()?;
+        println!("swept_contact: impact_step_fraction={impact:.6}, predicted_distance_m={unconstrained:.6}, solved_distance_m={solved:.6}");
+        let (edge_pairs, edge_before, edge_after) = tissue_solver::edge_contact_probe()?;
+        println!("edge_contact: active_pairs={edge_pairs}, initial_clearance_deficit_m={edge_before:.6}, final_clearance_deficit_m={edge_after:.6}");
+        let (self_contacts, self_before, self_after) = tissue_solver::self_contact_probe()?;
+        println!("self_contact: active_pairs={self_contacts}, initial_clearance_deficit_m={self_before:.6}, final_clearance_deficit_m={self_after:.6}");
+        let (free, friction, friction_volume, friction_gap, energy) =
+            tissue_solver::friction_probe()?;
+        println!("friction: free_relative_slip_m={free:.6}, mu_0_5_relative_slip_m={friction:.6}, max_volume_error={friction_volume:.6}, max_clearance_deficit_m={friction_gap:.6}, dissipated_energy_j={energy:.6}");
+        let (pair_volume, pair_gap, pair_travel) = tissue_solver::soft_contact_probe()?;
+        println!("automatic_shell_contact: steps=120, dt=1/120 s, iterations=48, max_volume_error={pair_volume:.6}, max_clearance_deficit_m={pair_gap:.6}, lateral_travel_m={pair_travel:.6}");
+        println!("shell: steps=150, dt=1/120 s, iterations=36, max_volume_error={:.6}, max_node_penetration_m={:.6}, max_attachment_error_m={:.6}, max_skin_travel_m={:.6}",shell.volume_error,shell.node_penetration_m,shell.attachment_error_m,shell.shell_travel_m);
+        println!("rigid_core_max_volume_error={core_volume:.6}, rigid_core_node_penetration_m={core_penetration:.6}, press_elapsed_ms={press_ms:.3}");
+        println!("steps=120, dt=1/120 s, iterations=24, max_volume_error={volume:.6}, penetration_m={penetration:.6}, mean_lateral_growth_m={expansion:.6}");
+        return Ok(());
+    }
+    let default_model =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../женские тела/жт скелет KTF.glb");
+    let mut initial_model = args.peek().is_none().then(|| default_model.clone());
+    let mut initial_study = None;
+    if args.next_if(|arg| arg == "--prepare-video-study").is_some() {
+        let usage = "Usage: ktf --prepare-video-study VIDEO FIRST_FRAME LAST_FRAME";
+        let source = args.next().ok_or(usage)?;
+        let first = args
+            .next()
+            .and_then(|v| v.to_str()?.parse().ok())
+            .ok_or(usage)?;
+        let last = args
+            .next()
+            .and_then(|v| v.to_str()?.parse().ok())
+            .ok_or(usage)?;
+        if args.next().is_some() {
+            return Err(usage.into());
+        }
+        let case = video_study::prepare_cli(std::path::Path::new(&source), first, last)?;
+        println!("{}", case.display());
+        return Ok(());
+    }
+    while let Some(command) = args.next() {
+        if command == "--rigged-demo" {
+            initial_model = Some(default_model.clone());
+            continue;
+        }
+        let path = args
+            .next()
+            .ok_or("Usage: ktf [--rigged-demo | --import FILE] [--video-study STUDY_JSON] or ktf --strain-report DIRECTORY")?;
+
+        if command == "--strain-report" {
+            strain::write_report(std::path::Path::new(&path))?;
+            println!("Wrote joint-strain-summary.csv and joint-strain-field.csv");
+            return Ok(());
+        }
+        if command == "--video-study" {
+            initial_study = Some(std::path::PathBuf::from(path));
+            continue;
+        }
+        if command != "--import" {
+            return Err("Usage: ktf [--rigged-demo | --import FILE] [--video-study STUDY_JSON] or ktf --strain-report DIRECTORY".into());
+        }
+        initial_model = Some(std::path::PathBuf::from(path));
+    }
+
+    let options = eframe::NativeOptions {
+        renderer: eframe::Renderer::Wgpu,
+        depth_buffer: render::DEPTH_BITS,
+        viewport: eframe::egui::ViewportBuilder::default()
+            .with_inner_size([1120.0, 760.0])
+            .with_min_inner_size([720.0, 480.0]),
+        ..Default::default()
+    };
+    Ok(eframe::run_native(
+        "KTF — Kinetic Tissue Framework",
+        options,
+        Box::new(move |cc| {
+            if initial_study.is_none() {
+                let viewer =
+                    model_view::Viewer::new(cc, initial_model.as_deref().unwrap_or(&default_model));
+                return Ok(Box::new(viewer) as Box<dyn eframe::App>);
+            }
+            let mut editor = app::Editor::new(cc);
+            if let Some(path) = initial_model {
+                editor.open_startup_model(&path)?;
+                cc.egui_ctx
+                    .send_viewport_cmd(eframe::egui::ViewportCommand::Title(format!(
+                        "KTF — {}",
+                        path.file_name().unwrap_or_default().to_string_lossy()
+                    )));
+            }
+            if let Some(path) = initial_study {
+                editor.open_video_study(&path);
+            }
+            Ok(Box::new(editor))
+        }),
+    )?)
+}

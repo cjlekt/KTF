@@ -1,0 +1,10 @@
+/work/
+/target/
+/reference/video-studies/
+/reference/baseline/
+/reference/*.local.json
+*.lnk
+__pycache__/
+*.pyc
+.env
+.env.*
