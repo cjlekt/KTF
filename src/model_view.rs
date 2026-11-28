@@ -86,6 +86,7 @@ struct BodyContact {
     chest_faces: Vec<[usize; 3]>,
     contact_edges: Vec<[usize; 2]>,
     unresolved_contact: std::cell::Cell<bool>,
+    contact_neighbors: Vec<Vec<(usize, f32)>>,
     relax_chest: bool,
     chest_edges: Vec<Vec<(usize, f32)>>,
     chest: Vec<(usize, f32)>,
@@ -170,6 +171,23 @@ impl BodyContact {
                 }
             }
         }
+        // KTF-PERF KTF-018: rest-edge weights are shared by all contact iterations.
+        let contact_neighbors = neighbors
+            .iter()
+            .zip(&limb_neighbors)
+            .zip(&chest)
+            .enumerate()
+            .map(|(i, ((soft, limb), &(_, weight)))| {
+                let adjacency = if weight > 0.0 { soft } else { limb };
+                adjacency
+                    .iter()
+                    .map(|&j| {
+                        let weight = surface.rest[i].distance(surface.rest[j]).max(0.008).recip();
+                        (j, weight)
+                    })
+                    .collect()
+            })
+            .collect();
         Self {
             chest_pressure: 1.0,
             repulsion: 0.2,
@@ -177,6 +195,7 @@ impl BodyContact {
             chest_faces,
             contact_edges: contact_edges.into_iter().collect(),
             unresolved_contact: std::cell::Cell::new(false),
+            contact_neighbors,
             relax_chest: true,
             chest_edges,
             chest,
@@ -651,7 +670,7 @@ impl BodyContact {
             spread.copy_from_slice(&correction);
             for _ in 0..15 {
                 for (i, slot) in next.iter_mut().enumerate() {
-                    let mean = self.contact_neighbor_mean(surface, i, &spread);
+                    let mean = self.contact_neighbor_mean(i, &spread);
                     *slot = if active[i] {
                         correction[i] * 0.68 + mean * 0.32
                     } else {
@@ -689,16 +708,12 @@ impl BodyContact {
         }
     }
 
-    fn contact_neighbor_mean(&self, surface: &Surface, i: usize, field: &[Vec3]) -> Vec3 {
-        let edges = if self.chest[i].1 > 0.0 {
-            &self.neighbors[i]
-        } else {
-            &self.limb_neighbors[i]
-        };
-        let (sum, total) = edges.iter().fold((Vec3::ZERO, 0.0), |(sum, total), &j| {
-            let weight = surface.rest[i].distance(surface.rest[j]).max(0.008).recip();
-            (sum + field[j] * weight, total + weight)
-        });
+    fn contact_neighbor_mean(&self, i: usize, field: &[Vec3]) -> Vec3 {
+        let (sum, total) = self.contact_neighbors[i]
+            .iter()
+            .fold((Vec3::ZERO, 0.0), |(sum, total), &(j, weight)| {
+                (sum + field[j] * weight, total + weight)
+            });
         if total > 0.0 {
             sum / total
         } else {
@@ -712,7 +727,7 @@ impl BodyContact {
         let mut next = field.clone();
         for _ in 0..20 {
             for (i, value) in next.iter_mut().enumerate() {
-                *value = original[i] * 0.12 + self.contact_neighbor_mean(surface, i, &field) * 0.88;
+                *value = original[i] * 0.12 + self.contact_neighbor_mean(i, &field) * 0.88;
             }
             std::mem::swap(&mut field, &mut next);
         }
