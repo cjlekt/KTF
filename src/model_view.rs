@@ -84,6 +84,8 @@ struct BodyContact {
     repulsion: f32,
 
     chest_faces: Vec<[usize; 3]>,
+    contact_edges: Vec<[usize; 2]>,
+    unresolved_contact: std::cell::Cell<bool>,
     relax_chest: bool,
     chest_edges: Vec<Vec<(usize, f32)>>,
     chest: Vec<(usize, f32)>,
@@ -160,11 +162,21 @@ impl BodyContact {
             })
             .map(|face| [face[0], face[1], face[2]])
             .collect();
+        let mut contact_edges = std::collections::BTreeSet::new();
+        for face in surface.faces() {
+            for (&a, &b) in face.iter().zip(face.iter().cycle().skip(1)) {
+                if a != b && (leg[a] || leg[b] || chest[a].1 > 0.0 || chest[b].1 > 0.0) {
+                    contact_edges.insert([a.min(b), a.max(b)]);
+                }
+            }
+        }
         Self {
             chest_pressure: 1.0,
             repulsion: 0.2,
 
             chest_faces,
+            contact_edges: contact_edges.into_iter().collect(),
+            unresolved_contact: std::cell::Cell::new(false),
             relax_chest: true,
             chest_edges,
             chest,
@@ -465,7 +477,8 @@ impl BodyContact {
                 }
             }
         }
-        for &limb in &self.triangles {
+        let mut visited = vec![usize::MAX; self.chest_faces.len()];
+        for (limb_index, &limb) in self.triangles.iter().enumerate() {
             let (lo, hi) = bounds(limb);
             let a = limb.map(|v| points[v]);
             let rest_center = limb.map(|v| surface.rest[v]).into_iter().sum::<Vec3>() / 3.0;
@@ -476,6 +489,10 @@ impl BodyContact {
                             continue;
                         };
                         for &index in candidates {
+                            if visited[index] == limb_index {
+                                continue;
+                            }
+                            visited[index] = limb_index;
                             let chest = self.chest_faces[index];
                             let other =
                                 chest.map(|v| surface.rest[v]).into_iter().sum::<Vec3>() / 3.0;
@@ -497,6 +514,7 @@ impl BodyContact {
         false
     }
     fn separate_chest(&self, surface: &Surface, points: &mut [Vec3]) {
+        self.unresolved_contact.set(false);
         if self.repulsion == 0.0 {
             return;
         }
@@ -516,9 +534,10 @@ impl BodyContact {
                 points.copy_from_slice(&retry);
             }
         }
-        // Relax the entire displacement, including the imported shell pass.
+        let unresolved = self.crossings(surface, points, |_, _| true);
+        self.unresolved_contact.set(unresolved);
         // Keep the closest tested pose on the separated side of first contact.
-        if points != original && !self.crossings(surface, points, |_, _| true) {
+        if points != original && !unresolved {
             self.smooth_contact(surface, &original, points);
             let solved = points.to_vec();
             let mut trial = original.clone();
@@ -548,26 +567,34 @@ impl BodyContact {
         iterations: usize,
     ) {
         let base = points.to_vec();
-        let mut normals = vec![Vec3::ZERO; points.len()];
-        surface.normals(points, &mut normals);
-        let mut correction = normals.clone();
+        let mut correction = vec![Vec3::ZERO; points.len()];
         let mut active = vec![false; points.len()];
         let mut touched = false;
+        let mut best_count = usize::MAX;
+        let mut stalled = 0;
+        let mut best = base.clone();
+        let limits: Vec<_> = self
+            .contact_edges
+            .iter()
+            .map(|&[a, b]| base[a].distance(base[b]) * 1.45 + 0.001)
+            .collect();
         let mut spread = correction.clone();
         let mut next = correction.clone();
         for _ in 0..iterations {
             correction.fill(Vec3::ZERO);
             active.fill(false);
-            let mut any = false;
+            let mut crossings = 0;
             self.crossings(surface, points, |limb, chest| {
-                any = true;
+                crossings += 1;
                 let [a, b, c] = limb.map(|i| points[i]);
                 let arm_normal = (b - a).cross(c - a).normalize_or_zero();
-                let inward = -chest
-                    .map(|i| normals[i])
-                    .into_iter()
-                    .sum::<Vec3>()
-                    .normalize_or_zero();
+                let [x, y, z] = chest.map(|i| points[i]);
+                let Some(inward) = (z - x).cross(y - x).try_normalize() else {
+                    return false;
+                };
+                if arm_normal == Vec3::ZERO {
+                    return false;
+                }
                 // Choose the least separating translation among outward-facing face axes.
                 let preferred = (inward + arm_normal * 0.35).normalize_or(inward);
                 let mut axis = preferred;
@@ -604,11 +631,21 @@ impl BodyContact {
                 }
                 false
             });
-            if !any {
+            if crossings == 0 {
                 if touched {
                     self.smooth_contact(surface, &base, points);
                 }
                 break;
+            }
+            if crossings < best_count {
+                best_count = crossings;
+                best.copy_from_slice(points);
+                stalled = 0;
+            } else {
+                stalled += 1;
+                if stalled >= 16 {
+                    break;
+                }
             }
             touched = true;
             spread.copy_from_slice(&correction);
@@ -626,8 +663,32 @@ impl BodyContact {
             for (p, d) in points.iter_mut().zip(&spread) {
                 *p += *d;
             }
+            self.limit_contact_strain(&limits, points);
         }
     }
+
+    fn limit_contact_strain(&self, limits: &[f32], points: &mut [Vec3]) {
+        // KTF-BUG KTF-001: contact translations must share strain across edges.
+        // Use the posed surface as the material target for this contact pass.
+        for _ in 0..4 {
+            let mut changed = false;
+            for (&[a, b], &limit) in self.contact_edges.iter().zip(limits) {
+                let edge = points[b] - points[a];
+                let length = edge.length();
+                if length <= limit {
+                    continue;
+                }
+                let delta = edge * ((length - limit) * 0.5 / length);
+                points[a] += delta;
+                points[b] -= delta;
+                changed = true;
+            }
+            if !changed {
+                break;
+            }
+        }
+    }
+
     fn contact_neighbor_mean(&self, surface: &Surface, i: usize, field: &[Vec3]) -> Vec3 {
         let edges = if self.chest[i].1 > 0.0 {
             &self.neighbors[i]
@@ -846,6 +907,7 @@ impl Model {
 
     fn posed_body(&mut self) -> Vec<Vec3> {
         let mut points = self.surface_with_drivers();
+        self.leg_contact.unresolved_contact.set(false);
         if self
             .arms
             .iter()
@@ -1310,6 +1372,9 @@ impl eframe::App for Viewer {
                             });
                             ui.checkbox(&mut self.show_chest_mask, "Показать маску груди");
                         }
+                        if model.leg_contact.unresolved_contact.get() {
+                            ui.colored_label(egui::Color32::YELLOW, "Осталось пересечение руки и груди");
+                        }
                         egui::ComboBox::from_label("Кость")
                             .selected_text(model.rig.joint_label(model.joint.unwrap_or(joint)))
                             .show_ui(ui, |ui| {
@@ -1661,6 +1726,35 @@ mod tests {
         assert_eq!(model.offsets[shoulder], requested);
         assert!(!model.leg_contact.crosses_chest(&model.surface, &corrected));
         assert_eq!(model.posed_body(), corrected);
+
+        // KTF-TEST KTF-001: the reported approach must not tear the axillary surface.
+        for z in [-90.0, -105.0, -115.0, -120.0, -125.0] {
+            model.offsets[shoulder] = Vec3::new(0.0, -80.0, z);
+            let start = std::time::Instant::now();
+            let points = model.posed_body();
+            let elapsed = start.elapsed();
+            let ratio = model
+                .leg_contact
+                .contact_edges
+                .iter()
+                .filter_map(|&[a, b]| {
+                    let length = model.surface.rest[a].distance(model.surface.rest[b]);
+                    (length > 0.008).then(|| points[a].distance(points[b]) / length)
+                })
+                .fold(1.0_f32, f32::max);
+            println!(
+                "KTF-001 Z={z}: edge ratio {ratio:.3}, residual {}, time {elapsed:?}",
+                model.leg_contact.unresolved_contact.get()
+            );
+            assert!(points.iter().all(|p| p.is_finite()));
+            if z == -120.0 {
+                assert!(
+                    ratio < 4.0,
+                    "contact-induced elongation at the reported pose: {ratio}"
+                );
+                assert!(!model.leg_contact.unresolved_contact.get());
+            }
+        }
 
         let (dense_rig, dense) =
             ImportedRig::load(&path.with_file_name("жт скелет KTF Detail.glb")).unwrap();
