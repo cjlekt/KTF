@@ -159,6 +159,67 @@ class NativeParity(unittest.TestCase):
                         self.assertLessEqual(stats.peak_tasks, threads)
                         self.assertFalse(ipc.has_intersections(python.mesh, actual.astype(float)))
 
+    def test_cooperative_cancel_retains_history_and_sparse_sum(self):
+        data = scene()
+        optimized = self.backend(data)
+        control = self.backend(data)
+        advance = getattr(optimized.dll, "ktf_ipc_advance_profiled", None)
+        if advance is None:
+            self.skipTest("requires the Stage F ABI extension")
+        callback_type = c.CFUNCTYPE(c.c_int32, c.c_void_p)
+        advance.argtypes = [c.c_void_p, F32, F32, c.c_size_t, c.POINTER(Stats), c.c_void_p,
+                            c.c_uint32, callback_type, c.c_void_p, c.c_char_p, c.c_size_t]
+        target = np.asarray(data["rest"], dtype=np.float32)
+        target[3:] += [.06, -.01, -.04]
+        actual = np.full(target.shape, 123, dtype=np.float32)
+        expected = actual.copy()
+        count = 0
+
+        @callback_type
+        def cancel(_):
+            nonlocal count
+            count += 1
+            return int(count == 5)  # after preparation and a stage of the first iteration
+
+        @callback_type
+        def allow(_):
+            return 0
+
+        def step(backend, output, flags, flag):
+            return advance(backend.handle, target.ctypes.data_as(F32), output.ctypes.data_as(F32),
+                           len(output), c.byref(Stats()), None, flags, flag, None,
+                           backend.error, len(backend.error))
+
+        self.assertEqual(step(optimized, actual, 0, cancel), 2)
+        np.testing.assert_array_equal(actual, expected)
+        for depth in (.0, -.02, .01):
+            target[3:, 2] += depth
+            self.assertEqual(step(optimized, actual, 0, allow), 0)
+            self.assertEqual(step(control, expected, 1, allow), 0)
+            np.testing.assert_array_equal(actual, expected)
+
+    def test_row_parallel_pcg_matches_serial_matvec(self):
+        data = scene()
+        # The non-contact vertices exercise the large-matrix path while the
+        # two patches continue to supply off-diagonal friction and PSD terms.
+        extra = [[float(i), 10., 10.] for i in range(3_000)]
+        data["rest"] += extra
+        data["mobility"] += [1.] * len(extra)
+        control, candidate = self.backend(data), self.backend(data)
+        advance = getattr(candidate.dll, "ktf_ipc_advance_profiled", None)
+        if advance is None:
+            self.skipTest("requires the Stage F ABI extension")
+        advance.argtypes = [c.c_void_p, F32, F32, c.c_size_t, c.POINTER(Stats), c.c_void_p,
+                            c.c_uint32, c.c_void_p, c.c_void_p, c.c_char_p, c.c_size_t]
+        target = np.asarray(data["rest"], dtype=np.float32)
+        target[3:6] += [.04, .02, -.03]
+        expected, _ = control.step(target)
+        actual = np.empty_like(target)
+        candidate.check(advance(candidate.handle, target.ctypes.data_as(F32), actual.ctypes.data_as(F32),
+                                len(target), c.byref(Stats()), None, 2, None, None,
+                                candidate.error, len(candidate.error)))
+        np.testing.assert_array_equal(actual, expected)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

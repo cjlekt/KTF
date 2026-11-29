@@ -2,7 +2,16 @@
 use crate::ipc_contact::{ContactGeometry, PoseBackend};
 use glam::Vec3;
 use serde_json::{json, Value};
-use std::{ffi::c_char, path::Path, ptr::NonNull, sync::Mutex, time::Instant};
+use std::{
+    ffi::{c_char, c_void},
+    path::Path,
+    ptr::NonNull,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex,
+    },
+    time::Instant,
+};
 
 // Parallel native work and parallel graphics packing cannot hold this reservation together.
 pub(crate) static COMPUTE: Mutex<()> = Mutex::new(());
@@ -75,6 +84,80 @@ struct Stats {
 
 enum Session {}
 
+#[repr(C)]
+#[derive(Default)]
+struct CcdBatch {
+    candidates: u64,
+    edge_edge: u64,
+    face_vertex: u64,
+    candidate_bytes: u64,
+    rss_before: u64,
+    rss_after_broad: u64,
+    rss_after_narrow: u64,
+    broad_ms: f64,
+    narrow_ms: f64,
+    alpha: f64,
+}
+
+#[repr(C)]
+#[derive(Default)]
+struct Profile {
+    phase_ms: [f64; 12],
+    process_cpu_ms: f64,
+    ccd_batches: u64,
+    ccd_stencils: u64,
+    peak_ccd_candidates: u64,
+    peak_candidate_bytes: u64,
+    ccd_output_allocations: u64,
+    pcg_iterations: u64,
+    iterations: u64,
+    peak_rss_before_broad: u64,
+    peak_rss_after_broad: u64,
+    peak_rss_after_ccd: u64,
+    hessian_peak_nnz: u64,
+    hessian_growths: u64,
+    batches: [CcdBatch; 16],
+}
+
+impl Profile {
+    fn metrics(&self) -> Value {
+        let phases = [
+            "broad",
+            "narrow_discrete",
+            "ccd_narrow",
+            "energy",
+            "gradient",
+            "hessian",
+            "assembly",
+            "preconditioner",
+            "pcg",
+            "line_search",
+            "validation",
+            "other",
+        ];
+        let durations: serde_json::Map<String, Value> = phases
+            .into_iter()
+            .zip(self.phase_ms)
+            .map(|(name, ms)| (name.into(), json!(ms)))
+            .collect();
+        let batches = self.batches.iter().take(self.ccd_batches as usize).map(|b| json!({
+            "candidates": b.candidates, "edge_edge": b.edge_edge, "face_vertex": b.face_vertex,
+            "candidate_bytes": b.candidate_bytes,"rss_before": b.rss_before,
+            "rss_after_broad": b.rss_after_broad, "rss_after_narrow": b.rss_after_narrow,
+            "broad_ms": b.broad_ms, "narrow_ms": b.narrow_ms, "alpha": b.alpha,
+        })).collect::<Vec<_>>();
+        json!({
+            "exclusive_ms": durations, "process_cpu_ms": self.process_cpu_ms,
+            "ccd_batches": self.ccd_batches, "ccd_stencils": self.ccd_stencils,
+            "peak_ccd_candidates": self.peak_ccd_candidates, "peak_candidate_bytes": self.peak_candidate_bytes,
+            "ccd_output_allocations": self.ccd_output_allocations, "pcg_iterations": self.pcg_iterations,
+            "iterations": self.iterations, "peak_rss_before_broad": self.peak_rss_before_broad,
+            "peak_rss_after_broad": self.peak_rss_after_broad, "peak_rss_after_ccd": self.peak_rss_after_ccd,
+            "hessian_peak_nnz": self.hessian_peak_nnz, "hessian_growths": self.hessian_growths, "batches": batches,
+        })
+    }
+}
+
 type Version = unsafe extern "C" fn() -> u32;
 type Create = unsafe extern "C" fn(*const Geometry, *mut *mut Session, *mut c_char, usize) -> i32;
 type Destroy = unsafe extern "C" fn(*mut Session);
@@ -87,11 +170,34 @@ type Advance = unsafe extern "C" fn(
     *mut c_char,
     usize,
 ) -> i32;
+type Cancel = unsafe extern "C" fn(*mut c_void) -> i32;
+type AdvanceProfiled = unsafe extern "C" fn(
+    *mut Session,
+    *const f32,
+    *mut f32,
+    usize,
+    *mut Stats,
+    *mut Profile,
+    u32,
+    Option<Cancel>,
+    *mut c_void,
+    *mut c_char,
+    usize,
+) -> i32;
+
+unsafe extern "C" fn is_cancelled(context: *mut c_void) -> i32 {
+    // Passed only with an Arc<AtomicBool> owned by the live Native session.
+    i32::from(unsafe { &*context.cast::<AtomicBool>() }.load(Ordering::Acquire))
+}
 
 pub(crate) struct Native {
     handle: NonNull<Session>,
     destroy: Destroy,
     advance: Advance,
+    advance_profiled: Option<AdvanceProfiled>,
+    profiling: bool,
+    flags: u32,
+    cancel: Option<Arc<AtomicBool>>,
     vertices: usize,
     tissue: bool,
     _library: libloading::Library,
@@ -116,7 +222,11 @@ fn indices<const N: usize>(input: &[[usize; N]]) -> Result<Vec<u32>, String> {
 }
 
 impl Native {
-    pub fn start(path: &Path, input: ContactGeometry<'_>) -> Result<Self, String> {
+    pub fn start(
+        path: &Path,
+        input: ContactGeometry<'_>,
+        cancel: Option<Arc<AtomicBool>>,
+    ) -> Result<Self, String> {
         let path = path
             .canonicalize()
             .map_err(|e| format!("{}: {e}", path.display()))?;
@@ -147,6 +257,18 @@ impl Native {
                     .map_err(|e| e.to_string())?,
             )
         };
+        let advance_profiled = unsafe {
+            library
+                .get::<AdvanceProfiled>(b"ktf_ipc_advance_profiled\0")
+                .ok()
+                .map(|symbol| *symbol)
+        };
+        let profiling = std::env::var_os("KTF_IPC_PROFILE").is_some();
+        let flags = u32::from(std::env::var_os("KTF_IPC_SPARSE_BASELINE").is_some())
+            | (u32::from(std::env::var_os("KTF_IPC_PARALLEL_PCG").is_some()) << 1);
+        if (profiling || flags != 0) && advance_profiled.is_none() {
+            return Err("IPC profiling or the sparse control requires a Stage F library".into());
+        }
         let _slot = COMPUTE
             .lock()
             .map_err(|_| "Native compute reservation poisoned")?;
@@ -191,6 +313,10 @@ impl Native {
             handle,
             destroy,
             advance,
+            advance_profiled,
+            profiling,
+            flags,
+            cancel,
             vertices,
             tissue,
             _library: library,
@@ -218,16 +344,47 @@ impl PoseBackend for Native {
             .lock()
             .map_err(|_| "Native compute reservation poisoned")?;
         let wait_ms = waiting.elapsed().as_secs_f64() * 1000.;
-        let result = unsafe {
-            (self.advance)(
-                self.handle.as_ptr(),
-                bytemuck::cast_slice(target).as_ptr(),
-                bytemuck::cast_slice_mut(&mut output).as_mut_ptr(),
-                self.vertices,
-                &mut stats,
-                error.as_mut_ptr().cast(),
-                error.len(),
-            )
+        let input = bytemuck::cast_slice(target).as_ptr();
+        let destination = bytemuck::cast_slice_mut(&mut output).as_mut_ptr();
+        let mut detail = Profile::default();
+        let result = if let Some(advance) = self.advance_profiled {
+            let (cancel, context): (Option<Cancel>, *mut c_void) = self
+                .cancel
+                .as_ref()
+                .map_or((None, std::ptr::null_mut()), |flag| {
+                    (Some(is_cancelled), Arc::as_ptr(flag).cast_mut().cast())
+                });
+            unsafe {
+                advance(
+                    self.handle.as_ptr(),
+                    input,
+                    destination,
+                    self.vertices,
+                    &mut stats,
+                    if self.profiling {
+                        &mut detail
+                    } else {
+                        std::ptr::null_mut()
+                    },
+                    self.flags,
+                    cancel,
+                    context,
+                    error.as_mut_ptr().cast(),
+                    error.len(),
+                )
+            }
+        } else {
+            unsafe {
+                (self.advance)(
+                    self.handle.as_ptr(),
+                    input,
+                    destination,
+                    self.vertices,
+                    &mut stats,
+                    error.as_mut_ptr().cast(),
+                    error.len(),
+                )
+            }
         };
         drop(slot);
         if result != 0 {
@@ -243,7 +400,7 @@ impl PoseBackend for Native {
             "IPC Native · {} шагов, {} контактов, {:.0} мс · RMS {:.4} · мин. зазор {gap_label}",
             stats.steps, stats.contacts, stats.math_ms, stats.rms
         );
-        let metrics = json!({
+        let mut metrics = json!({
             "backend": "native-1.6.1",
             "positions": null, "iterations": stats.steps, "contacts": stats.contacts, "gap": gap,
             "tissue": self.tissue, "gradient_before_last_step": stats.residual, "trials": stats.trials,
@@ -259,6 +416,11 @@ impl PoseBackend for Native {
                           "boundary_copy_bytes": stats.boundary_copy_bytes,
                           "tracked_capacity_growths": stats.tracked_buffer_growths + u64::from(buffer_grew)}
         });
+        if self.profiling {
+            metrics["stage_f"] = detail.metrics();
+            metrics["stage_f"]["sparse_baseline"] = json!(self.flags & 1 != 0);
+            metrics["stage_f"]["parallel_pcg"] = json!(self.flags & 2 != 0);
+        }
         Ok((output, status, metrics))
     }
 }

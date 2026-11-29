@@ -51,6 +51,32 @@ KTF_IPC_API void ktf_ipc_destroy(ktf_ipc_session*);
 /* Caller owns the two XYZ buffers. Their memory is never retained by the library. */
 KTF_IPC_API int32_t ktf_ipc_advance(ktf_ipc_session*, const float*, float*, size_t,
                                    ktf_ipc_stats*, char*, size_t);
+/* Optional ABI 1 extension. The original entry point and all its layouts stay valid. */
+#define KTF_IPC_PROFILE_PHASES 12
+#define KTF_IPC_BASELINE_SPARSE 1u
+#define KTF_IPC_PARALLEL_PCG 2u
+typedef int32_t (*ktf_ipc_cancel)(void*);
+typedef struct ktf_ipc_ccd_batch {
+    uint64_t candidates, edge_edge, face_vertex, candidate_bytes;
+    uint64_t rss_before, rss_after_broad, rss_after_narrow;
+    double broad_ms, narrow_ms, alpha;
+} ktf_ipc_ccd_batch;
+typedef struct ktf_ipc_profile {
+    /* Broad, discrete narrow, swept narrow, energy, gradient, Hessian, assembly,
+       preconditioner, PCG, line search, validation, remainder. */
+    double phase_ms[KTF_IPC_PROFILE_PHASES];
+    double process_cpu_ms;
+    uint64_t ccd_batches, ccd_stencils, peak_ccd_candidates, peak_candidate_bytes;
+    uint64_t ccd_output_allocations, pcg_iterations, iterations;
+    uint64_t peak_rss_before_broad, peak_rss_after_broad, peak_rss_after_ccd;
+    uint64_t hessian_peak_nnz, hessian_growths;
+    ktf_ipc_ccd_batch batches[16];
+} ktf_ipc_profile;
+
+/* Callback is invoked on the calling thread at safe boundaries. 2 means cancelled. */
+KTF_IPC_API int32_t ktf_ipc_advance_profiled(
+    ktf_ipc_session*, const float*, float*, size_t, ktf_ipc_stats*, ktf_ipc_profile*,
+    uint32_t, ktf_ipc_cancel, void*, char*, size_t);
 /*
  * Test-only diagnostic at a supplied state. No physical history is changed.
  * scalars has 4 entries (barrier, friction, CCD alpha, normal-contact count).

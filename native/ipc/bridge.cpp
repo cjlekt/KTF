@@ -1,10 +1,14 @@
 #include "bridge.h"
+#include "profile.hpp"
 
 #include <ipc/broad_phase/lbvh.hpp>
+#include <ipc/candidates/candidates.hpp>
 #include <ipc/ipc.hpp>
 #include <ipc/potentials/barrier_potential.hpp>
 #include <ipc/potentials/friction_potential.hpp>
+#include <oneapi/tbb/blocked_range.h>
 #include <oneapi/tbb/global_control.h>
+#include <oneapi/tbb/parallel_for.h>
 #include <oneapi/tbb/task_arena.h>
 #include <oneapi/tbb/task_scheduler_observer.h>
 
@@ -91,14 +95,31 @@ struct Terms {
 struct LinearScratch {
     VectorXd residual, preconditioned, search, product, inverse;
 
-    void solve(const Sparse& a, const VectorXd& gradient, VectorXd& direction)
+    void multiply(const Sparse& a, bool parallel)
+    {
+        if (!parallel || a.rows() < 8192) {
+            product.noalias() = a * search;
+            return;
+        }
+        // Each output row retains Eigen's order of accumulation. The task
+        // partition never changes a dot product or adds nested OpenMP workers.
+        tbb::parallel_for(tbb::blocked_range<Eigen::Index>(0, a.rows(), 2048), [&](const auto& rows) {
+            product.segment(rows.begin(), rows.size()).noalias() =
+                a.middleRows(rows.begin(), rows.size()) * search;
+        });
+    }
+
+    void solve(const Sparse& a, const VectorXd& gradient, VectorXd& direction, ktf::Profile& profile)
     {
         direction.setZero(gradient.size());
         const double tolerance = 0.02 * gradient.norm();
         residual = -gradient;
-        inverse = a.diagonal().cwiseInverse();
+        profile.time(ktf::preconditioner, [&] { inverse = a.diagonal().cwiseInverse(); });
         double prior = 0;
         for (int i = 0; i < 35 && residual.norm() > tolerance; ++i) {
+            if (profile.data) {
+                ++profile.data->pcg_iterations;
+            }
             preconditioned = inverse.cwiseProduct(residual);
             const double next = residual.dot(preconditioned);
             if (i == 0) {
@@ -106,7 +127,7 @@ struct LinearScratch {
             } else {
                 search = preconditioned + (next / prior) * search;
             }
-            product.noalias() = a * search;
+            multiply(a, (profile.flags & KTF_IPC_PARALLEL_PCG) != 0);
             const double denominator = search.dot(product);
             if (!std::isfinite(denominator) || denominator <= 0) {
                 throw std::runtime_error("IPC linear system lost positive curvature");
@@ -255,6 +276,7 @@ struct ktf_ipc_session {
         constant_hessian.resize(dimension, dimension);
         constant_hessian.setFromTriplets(triplets.begin(), triplets.end());
         correction.resize(dimension, dimension);
+        hessian.resize(dimension, dimension);
         for (auto* buffer : {&support, &prediction, &x, &trial, &delta, &gradient, &direction,
                              &current.elastic, &current.momentum, &candidate.elastic, &candidate.momentum,
                              &linear.residual, &linear.preconditioned, &linear.search, &linear.product,
@@ -299,29 +321,87 @@ struct ktf_ipc_session {
         }
     }
 
-    void build_terms(const VectorXd& points, Terms& terms)
+    void build_contacts(ipc::NormalCollisions& normal, const MatrixXd& vertices, ktf::Profile& profile)
     {
-        delta = points - support;
-        terms.elastic.noalias() = material * delta;
-        terms.elastic += anchor.cwiseProduct(delta);
-        terms.momentum = points - prediction;
-        terms.energy = 0.5 * (delta.dot(terms.elastic) + inertia.dot(terms.momentum.cwiseAbs2()));
-        terms.strain.clear();
-        for (const auto& edge : measured) {
-            const Vector3d axis = vertex(points, edge.b) - vertex(points, edge.a);
-            const double length = axis.norm();
-            double excess = std::max(length - (tissue ? 1.65 : 2.5) * edge.length, 0.0);
-            if (tissue) {
-                excess += std::min(length - 0.70 * edge.length, 0.0);
-            }
-            if (excess != 0 && length > 1e-9) {
-                terms.strain.push_back({edge.a, edge.b, axis / length, excess});
-                terms.energy += 60 * excess * excess;
-            }
+        ipc::Candidates candidates;
+        profile.time(ktf::broad, [&] { candidates.build(mesh, vertices, 0.5 * activation_distance, &broad); });
+        profile.time(ktf::narrow, [&] { normal.build(candidates, mesh, vertices, activation_distance, 0.); });
+    }
+
+    double ccd_step(ktf::Profile& profile)
+    {
+        // KTF-INVARIANT: this is the CPU/LBVH path of IPC Toolkit 1.6.1, split
+        // at its two public calls for profiling. Do not filter, sort, or cache pairs.
+        ipc::Candidates candidates;
+        auto* data = profile.data;
+        auto* batch = data ? &data->batches[data->ccd_batches] : nullptr;
+        if (data) {
+            batch->rss_before = ktf::peak_rss();
+            data->peak_rss_before_broad = std::max(data->peak_rss_before_broad, batch->rss_before);
         }
-        gather(points, terms.local);
-        terms.normal.build(mesh, terms.local, activation_distance, 0., &broad);
-        terms.energy += barrier(terms.normal, mesh, terms.local);
+        auto started = Clock::now();
+        profile.time(ktf::broad, [&] {
+            candidates.build(mesh, current.local, trial_local, 0., &broad);
+        });
+        if (data) {
+            batch->broad_ms = elapsed(started);
+            const auto bytes = [](const auto& entries) { return entries.capacity() * sizeof(entries[0]); };
+            const uint64_t capacity = bytes(candidates.vv_candidates) + bytes(candidates.ev_candidates)
+                + bytes(candidates.ee_candidates) + bytes(candidates.fv_candidates) + bytes(candidates.pv_candidates);
+            ++data->ccd_batches;
+            // The Toolkit dispatches one stencil per candidate. Internal Tight Inclusion
+            // subdivisions and allocator activity are not reported by its public API.
+            data->ccd_stencils += candidates.size();
+            data->peak_ccd_candidates = std::max<uint64_t>(data->peak_ccd_candidates, candidates.size());
+            data->peak_candidate_bytes = std::max(data->peak_candidate_bytes, capacity);
+            data->ccd_output_allocations += !candidates.vv_candidates.empty() + !candidates.ev_candidates.empty()
+                + !candidates.ee_candidates.empty() + !candidates.fv_candidates.empty() + !candidates.pv_candidates.empty();
+            batch->candidates = candidates.size();
+            batch->edge_edge = candidates.ee_candidates.size();
+            batch->face_vertex = candidates.fv_candidates.size();
+            batch->candidate_bytes = capacity;
+            batch->rss_after_broad = ktf::peak_rss();
+            data->peak_rss_after_broad = std::max(data->peak_rss_after_broad, batch->rss_after_broad);
+        }
+        profile.check();
+        started = Clock::now();
+        const double alpha = profile.time(ktf::ccd, [&] {
+            return candidates.compute_collision_free_stepsize(mesh, current.local, trial_local, 0.);
+        });
+        if (data) {
+            batch->narrow_ms = elapsed(started);
+            batch->alpha = alpha;
+            batch->rss_after_narrow = ktf::peak_rss();
+            data->peak_rss_after_ccd = std::max(data->peak_rss_after_ccd, batch->rss_after_narrow);
+        }
+        return alpha;
+    }
+
+    void build_terms(const VectorXd& points, Terms& terms, ktf::Profile& profile)
+    {
+        profile.time(ktf::energy, [&] {
+            delta = points - support;
+            terms.elastic.noalias() = material * delta;
+            terms.elastic += anchor.cwiseProduct(delta);
+            terms.momentum = points - prediction;
+            terms.energy = 0.5 * (delta.dot(terms.elastic) + inertia.dot(terms.momentum.cwiseAbs2()));
+            terms.strain.clear();
+            for (const auto& edge : measured) {
+                const Vector3d axis = vertex(points, edge.b) - vertex(points, edge.a);
+                const double length = axis.norm();
+                double excess = std::max(length - (tissue ? 1.65 : 2.5) * edge.length, 0.0);
+                if (tissue) {
+                    excess += std::min(length - 0.70 * edge.length, 0.0);
+                }
+                if (excess != 0 && length > 1e-9) {
+                    terms.strain.push_back({edge.a, edge.b, axis / length, excess});
+                    terms.energy += 60 * excess * excess;
+                }
+            }
+            gather(points, terms.local);
+        });
+        build_contacts(terms.normal, terms.local, profile);
+        profile.time(ktf::energy, [&] { terms.energy += barrier(terms.normal, mesh, terms.local); });
     }
 
     void prepare_anchors()
@@ -409,85 +489,137 @@ struct ktf_ipc_session {
         }
     }
 
-    void assemble(double& energy)
+    void assemble(double& energy, ktf::Profile& profile)
     {
         triplets.clear();
-        gradient = current.elastic + inertia.cwiseProduct(current.momentum);
-        for (const auto& strain : current.strain) {
-            const Vector3d force = 120 * strain.excess * strain.axis;
-            vertex(gradient, strain.a) -= force;
-            vertex(gradient, strain.b) += force;
-            Eigen::Matrix<double, 6, 1> axis;
-            axis << -strain.axis, strain.axis;
-            const int a = 3 * strain.a, b = 3 * strain.b;
-            append_outer(std::array<int, 6>{a, a + 1, a + 2, b, b + 1, b + 2}, axis, 120);
-        }
-        energy += volume_terms(x, true);
-        add_contact_gradient(barrier.gradient(current.normal, mesh, current.local));
-        motion = current.local - last_local;
-        if (tissue) {
-            energy += friction(tangential, mesh, motion);
-            add_contact_gradient(friction.gradient(tangential, mesh, motion));
-        }
+        profile.time(ktf::gradient, [&] {
+            gradient = current.elastic + inertia.cwiseProduct(current.momentum);
+            for (const auto& strain : current.strain) {
+                const Vector3d force = 120 * strain.excess * strain.axis;
+                vertex(gradient, strain.a) -= force;
+                vertex(gradient, strain.b) += force;
+                Eigen::Matrix<double, 6, 1> axis;
+                axis << -strain.axis, strain.axis;
+                const int a = 3 * strain.a, b = 3 * strain.b;
+                append_outer(std::array<int, 6>{a, a + 1, a + 2, b, b + 1, b + 2}, axis, 120);
+            }
+            energy += volume_terms(x, true);
+            add_contact_gradient(barrier.gradient(current.normal, mesh, current.local));
+            motion = current.local - last_local;
+            if (tissue) {
+                energy += profile.time(ktf::energy, [&] { return friction(tangential, mesh, motion); });
+                add_contact_gradient(friction.gradient(tangential, mesh, motion));
+            }
+        });
     }
 
-    void build_hessian()
+    void merge_hessian()
     {
-        auto ipc_hessian = barrier.hessian(current.normal, mesh, current.local, ipc::PSDProjectionMethod::CLAMP);
-        if (tissue) {
-            ipc_hessian += friction.hessian(tangential, mesh, motion, ipc::PSDProjectionMethod::CLAMP);
-        }
-        for (int j = 0; j < ipc_hessian.outerSize(); ++j) {
-            for (Eigen::SparseMatrix<double>::InnerIterator it(ipc_hessian, j); it; ++it) {
-                triplets.emplace_back(full_dof(static_cast<int>(it.row())),
-                                      full_dof(static_cast<int>(it.col())), it.value());
+        // KTF-PERF KTF-030: evaluate the same compressed row-wise sum in retained
+        // storage. No cached contact pattern, including when the active set changes.
+        hessian.setZero();
+        hessian.reserve(constant_hessian.nonZeros() + correction.nonZeros());
+        for (int row = 0; row < hessian.outerSize(); ++row) {
+            hessian.startVec(row);
+            Sparse::InnerIterator a(constant_hessian, row), b(correction, row);
+            while (a || b) {
+                if (!b || (a && a.index() < b.index())) {
+                    hessian.insertBack(row, a.index()) = a.value();
+                    ++a;
+                } else if (!a || b.index() < a.index()) {
+                    hessian.insertBack(row, b.index()) = b.value();
+                    ++b;
+                } else {
+                    hessian.insertBack(row, a.index()) = a.value() + b.value();
+                    ++a;
+                    ++b;
+                }
             }
         }
-        correction.setFromTriplets(triplets.begin(), triplets.end());
-        hessian = constant_hessian + correction;
+        hessian.finalize();
     }
 
-    void advance(const float* input, float* output, ktf_ipc_stats& stats)
+    void build_hessian(ktf::Profile& profile)
+    {
+        auto ipc_hessian = profile.time(ktf::hessian, [&] {
+            auto matrix = barrier.hessian(current.normal, mesh, current.local, ipc::PSDProjectionMethod::CLAMP);
+            if (tissue) {
+                matrix += friction.hessian(tangential, mesh, motion, ipc::PSDProjectionMethod::CLAMP);
+            }
+            return matrix;
+        });
+        profile.time(ktf::assembly, [&] {
+            for (int j = 0; j < ipc_hessian.outerSize(); ++j) {
+                for (Eigen::SparseMatrix<double>::InnerIterator it(ipc_hessian, j); it; ++it) {
+                    triplets.emplace_back(full_dof(static_cast<int>(it.row())),
+                                          full_dof(static_cast<int>(it.col())), it.value());
+                }
+            }
+            correction.setFromTriplets(triplets.begin(), triplets.end());
+            const auto allocated = hessian.data().allocatedSize();
+            if (profile.flags & KTF_IPC_BASELINE_SPARSE) {
+                hessian = constant_hessian + correction;
+            } else {
+                merge_hessian();
+            }
+            if (profile.data) {
+                profile.data->hessian_growths += allocated < hessian.data().allocatedSize();
+                profile.data->hessian_peak_nnz = std::max<uint64_t>(profile.data->hessian_peak_nnz, hessian.nonZeros());
+            }
+        });
+    }
+
+    void advance(const float* input, float* output, ktf_ipc_stats& stats, ktf::Profile& profile)
     {
         const auto started = Clock::now();
         auto clock = started;
         const auto triplet_capacity = triplets.capacity();
         const auto correction_capacity = correction.data().allocatedSize();
         const auto hessian_capacity = hessian.data().allocatedSize();
+        profile.switch_to(ktf::boundary);
+        profile.check();
         support = Eigen::Map<const Eigen::VectorXf>(input, dimension).cast<double>();
         if (!support.allFinite()) {
             throw std::invalid_argument("Invalid IPC support");
         }
         stats.boundary_ms += elapsed(clock);
+        profile.switch_to(ktf::other);
 
         prediction = last + 0.5 * (last - previous);
         x = last;
         gather(last, last_local);
         prepare_anchors();
         if (tissue) {
-            last_contacts.build(mesh, last_local, activation_distance, 0., &broad);
-            tangential.build(mesh, last_local, last_contacts, barrier, 0.08);
+            build_contacts(last_contacts, last_local, profile);
+            profile.time(ktf::narrow, [&] { tangential.build(mesh, last_local, last_contacts, barrier, 0.08); });
             stats.friction = tangential.size();
         }
         bool accepted_terms = false;
         for (int iteration = 0; iteration < 16; ++iteration) {
+            profile.check();
+            if (profile.data) {
+                ++profile.data->iterations;
+            }
             if (!accepted_terms) {
                 clock = Clock::now();
-                build_terms(x, current);
+                build_terms(x, current, profile);
                 stats.contact_ms += elapsed(clock);
             }
             clock = Clock::now();
             double energy = current.energy;
-            assemble(energy);
+            assemble(energy, profile);
             stats.residual = gradient.cwiseAbs().maxCoeff();
             if (stats.residual < 1e-5) {
                 break;
             }
-            build_hessian();
+            build_hessian(profile);
+            profile.check();
             stats.derivative_ms += elapsed(clock);
             clock = Clock::now();
-            linear.solve(hessian, gradient, direction);
-            const double slope = gradient.dot(direction);
+            const double slope = profile.time(ktf::linear, [&] {
+                linear.solve(hessian, gradient, direction, profile);
+                return gradient.dot(direction);
+            });
             stats.linear_ms += elapsed(clock);
             if (!std::isfinite(slope) || slope >= 0) {
                 break;
@@ -495,55 +627,63 @@ struct ktf_ipc_session {
             clock = Clock::now();
             trial = x + direction;
             gather(trial, trial_local);
-            double alpha = ipc::compute_collision_free_stepsize(mesh, current.local, trial_local, 0., &broad);
+            double alpha = ccd_step(profile);
             stats.ccd_ms += elapsed(clock);
             clock = Clock::now();
             bool accepted = false;
-            for (int attempt = 0; attempt < 12 && alpha >= 1e-10; ++attempt) {
-                trial = x + alpha * direction;
-                build_terms(trial, candidate);
-                double next = candidate.energy + volume_terms(trial, false);
-                if (tissue) {
-                    motion = candidate.local - last_local;
-                    next += friction(tangential, mesh, motion);
-                }
-                ++stats.trials;
-                if (next <= energy + 1e-4 * alpha * slope) {
-                    x.swap(trial);
+            profile.time(ktf::search, [&] {
+                for (int attempt = 0; attempt < 12 && alpha >= 1e-10; ++attempt) {
+                    profile.check();
+                    trial = x + alpha * direction;
+                    build_terms(trial, candidate, profile);
+                    double next = profile.time(ktf::energy, [&] { return candidate.energy + volume_terms(trial, false); });
                     if (tissue) {
-                        std::swap(current, candidate);
+                        motion = candidate.local - last_local;
+                        next += profile.time(ktf::energy, [&] { return friction(tangential, mesh, motion); });
                     }
-                    accepted_terms = tissue;
-                    accepted = true;
-                    ++stats.steps;
-                    break;
+                    ++stats.trials;
+                    if (next <= energy + 1e-4 * alpha * slope) {
+                        x.swap(trial);
+                        if (tissue) {
+                            std::swap(current, candidate);
+                        }
+                        accepted_terms = tissue;
+                        accepted = true;
+                        ++stats.steps;
+                        break;
+                    }
+                    alpha *= 0.5;
                 }
-                alpha *= 0.5;
-            }
+            });
             stats.search_ms += elapsed(clock);
             if (!accepted) {
                 break;
             }
         }
-        // Validate exactly the precision consumed by the viewer before changing history.
-        for (auto& coordinate : x) {
-            coordinate = static_cast<float>(coordinate);
-        }
-        gather(x, trial_local);
-        if (!x.allFinite() || ipc::has_intersections(mesh, trial_local, &broad)) {
-            throw std::runtime_error("IPC result rejected; checkpoint retained");
-        }
-        final_contacts.build(mesh, trial_local, activation_distance, 0., &broad);
-        stats.contacts = final_contacts.size();
-        stats.vv = final_contacts.vv_collisions.size();
-        stats.ev = final_contacts.ev_collisions.size();
-        stats.fv = final_contacts.fv_collisions.size();
-        stats.ee = final_contacts.ee_collisions.size();
-        stats.gap = stats.contacts ? std::sqrt(final_contacts.compute_minimum_distance(mesh, trial_local))
-                                   : std::numeric_limits<double>::quiet_NaN();
-        stats.rms = std::sqrt((x - support).squaredNorm() / (dimension / 3));
-        volume_terms(support, false, &stats.volume_input);
-        volume_terms(x, false, &stats.volume_output);
+        profile.check();
+        profile.time(ktf::validation, [&] {
+            // Validate exactly the precision consumed by the viewer before changing history.
+            for (auto& coordinate : x) {
+                coordinate = static_cast<float>(coordinate);
+            }
+            gather(x, trial_local);
+            if (!x.allFinite() || ipc::has_intersections(mesh, trial_local, &broad)) {
+                throw std::runtime_error("IPC result rejected; checkpoint retained");
+            }
+            final_contacts.build(mesh, trial_local, activation_distance, 0., &broad);
+            stats.contacts = final_contacts.size();
+            stats.vv = final_contacts.vv_collisions.size();
+            stats.ev = final_contacts.ev_collisions.size();
+            stats.fv = final_contacts.fv_collisions.size();
+            stats.ee = final_contacts.ee_collisions.size();
+            stats.gap = stats.contacts ? std::sqrt(final_contacts.compute_minimum_distance(mesh, trial_local))
+                                       : std::numeric_limits<double>::quiet_NaN();
+            stats.rms = std::sqrt((x - support).squaredNorm() / (dimension / 3));
+            volume_terms(support, false, &stats.volume_input);
+            volume_terms(x, false, &stats.volume_output);
+        });
+        profile.check();
+        profile.switch_to(ktf::boundary);
         clock = Clock::now();
         Eigen::Map<Eigen::VectorXf>(output, dimension) = x.cast<float>();
         previous.swap(last);
@@ -566,6 +706,11 @@ int32_t guarded(char* error, size_t size, F&& f) noexcept
     try {
         f();
         return 0;
+    } catch (const ktf::Cancelled& e) {
+        if (error && size) {
+            std::snprintf(error, size, "%s", e.what());
+        }
+        return 2;
     } catch (const std::exception& e) {
         if (error && size) {
             std::snprintf(error, size, "%s", e.what());
@@ -606,17 +751,32 @@ void ktf_ipc_destroy(ktf_ipc_session* session) { delete session; }
 int32_t ktf_ipc_advance(ktf_ipc_session* session, const float* input, float* output, size_t vertices,
                        ktf_ipc_stats* stats, char* error, size_t size)
 {
+    return ktf_ipc_advance_profiled(session, input, output, vertices, stats, nullptr, 0, nullptr, nullptr, error, size);
+}
+
+int32_t ktf_ipc_advance_profiled(ktf_ipc_session* session, const float* input, float* output,
+                                size_t vertices, ktf_ipc_stats* stats, ktf_ipc_profile* output_profile,
+                                uint32_t flags, ktf_ipc_cancel cancel, void* context, char* error, size_t size)
+{
     return guarded(error, size, [&] {
         if (!session || !input || !output || !stats || vertices != size_t(session->dimension / 3)) {
             throw std::invalid_argument("Invalid IPC pose buffers");
         }
         *stats = {};
+        if (output_profile) {
+            *output_profile = {};
+        }
         const auto requested = Clock::now();
         session->activity.peak.store(session->activity.active.load(std::memory_order_relaxed),
                                      std::memory_order_relaxed);
         session->run([&] {
             stats->wait_ms = elapsed(requested);
-            session->advance(input, output, *stats);
+            const double cpu = output_profile ? ktf::process_cpu_ms() : 0;
+            ktf::Profile profile{output_profile, flags, cancel, context};
+            session->advance(input, output, *stats, profile);
+            if (output_profile) {
+                output_profile->process_cpu_ms = std::max(0., ktf::process_cpu_ms() - cpu);
+            }
         });
     });
 }

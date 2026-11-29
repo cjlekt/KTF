@@ -158,6 +158,7 @@ pub(crate) fn start_backend(
         Ok(Box::new(crate::ipc_native::Native::start(
             std::path::Path::new(&path),
             geometry,
+            cancel,
         )?))
     } else {
         Ok(Box::new(Worker::start_with(geometry, cancel)?))
