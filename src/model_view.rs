@@ -1971,6 +1971,33 @@ mod tests {
         assert!(!model.leg_contact.crosses_chest(&model.surface, &corrected));
         assert_eq!(model.posed_body(), corrected);
 
+        // KTF-TEST KTF-025: opt-in export for independent native CCD on the same patches.
+        if let Some(directory) = std::env::var_os("KTF_IPC_SNAPSHOTS") {
+            let directory = std::path::PathBuf::from(directory);
+            std::fs::create_dir_all(&directory).unwrap();
+            model.offsets[shoulder] = Vec3::new(0.0, -80.0, -60.0);
+            let clear_start = model.posed_body();
+            let mut samples = Vec::new();
+            for angle in [-62.5, -65.0, -120.0] {
+                model.offsets[shoulder] = Vec3::new(0.0, -80.0, angle);
+                samples.push(model.surface_with_drivers());
+            }
+            let xyz = |points: &[Vec3]| points.iter().map(|p| p.to_array()).collect::<Vec<_>>();
+            for (name, from, to) in [
+                ("z60-to-z62_5", &clear_start, &samples[0]),
+                ("z60-to-z65", &clear_start, &samples[1]),
+                ("z65-to-z120", &samples[1], &samples[2]),
+            ] {
+                let snapshot = serde_json::json!({
+                    "rest": xyz(&model.surface.rest), "start": xyz(from), "goal": xyz(to),
+                    "chest": model.leg_contact.chest_faces, "limb": model.leg_contact.triangles,
+                    "adjacent": model.leg_contact.contact_edges,
+                });
+                let file = std::fs::File::create(directory.join(format!("{name}.json"))).unwrap();
+                serde_json::to_writer(file, &snapshot).unwrap();
+            }
+        }
+
         // Compare the viewer's history-dependent solve directly with the static path.
         model.offsets[shoulder] = Vec3::ZERO;
         let mut neutral = model.surface_with_drivers();
