@@ -1,5 +1,6 @@
 /work/
 /target/
+/reports/
 /reference/video-studies/
 /reference/baseline/
 /reference/*.local.json

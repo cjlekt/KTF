@@ -5,6 +5,8 @@ use eframe::{egui, egui_wgpu::RenderState};
 use glam::{Vec2, Vec3};
 use std::path::Path;
 
+pub(crate) mod audit;
+
 fn arm_joints(rig: &ImportedRig) -> [Option<usize>; 4] {
     use crate::motion::JointRole::*;
     let roles = rig.retarget();

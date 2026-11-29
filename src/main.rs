@@ -19,6 +19,15 @@ mod video_study;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut args = std::env::args_os().skip(1).peekable();
+    if args.next_if(|arg| arg == "--ipc-audit").is_some() {
+        let usage = "Usage: ktf --ipc-audit MODEL OUTPUT_DIRECTORY";
+        let model = args.next().ok_or(usage)?;
+        let output = args.next().ok_or(usage)?;
+        if args.next().is_some() {
+            return Err(usage.into());
+        }
+        return model_view::audit::run(model.into(), output.into());
+    }
     if args.next_if(|arg| arg == "--physics-probe").is_some() {
         if args.next().is_some() {
             return Err("Usage: ktf --physics-probe".into());

@@ -8,6 +8,7 @@ pub(crate) struct Worker {
     input: ChildStdin,
     output: BufReader<ChildStdout>,
     pub(crate) last: Vec<Vec3>,
+    metrics: Value,
 }
 
 pub(crate) fn enabled() -> bool {
@@ -36,6 +37,7 @@ impl Worker {
             input,
             output,
             last: start.to_vec(),
+            metrics: Value::Null,
         };
         if worker.exchange(&init)?["ready"] != true {
             return Err("IPC initialization failed".into());
@@ -44,23 +46,31 @@ impl Worker {
     }
 
     pub(crate) fn advance(&mut self, target: &[Vec3]) -> Result<String, String> {
-        let reply = self.exchange(&json!({"target": xyz(target)}))?;
+        let started = std::time::Instant::now();
+        let mut reply = self.exchange(&json!({"target": xyz(target)}))?;
         let xyz: Vec<[f32; 3]> =
-            serde_json::from_value(reply["positions"].clone()).map_err(|err| err.to_string())?;
+            serde_json::from_value(reply["positions"].take()).map_err(|err| err.to_string())?;
         if xyz.len() != target.len() || xyz.iter().flatten().any(|v| !v.is_finite()) {
             return Err("IPC delivered invalid coordinates".into());
         }
         self.last = xyz.into_iter().map(Vec3::from_array).collect();
+        reply["exchange_ms"] = json!(started.elapsed().as_secs_f64() * 1000.0);
         let gap = reply["gap"]
             .as_f64()
             .map_or_else(|| "—".to_owned(), |v| format!("{v:.5}"));
-        Ok(format!(
+        let status = format!(
             "IPC · {} шагов, {} контактов, {:.0} мс · RMS {:.4} · мин. зазор {gap}",
             reply["iterations"],
             reply["contacts"],
             reply["ms"].as_f64().unwrap_or_default(),
             reply["target_rms"].as_f64().unwrap_or_default(),
-        ))
+        );
+        self.metrics = reply;
+        Ok(status)
+    }
+
+    pub(crate) fn audit_metrics(&self) -> &Value {
+        &self.metrics
     }
 
     fn exchange(&mut self, request: &Value) -> Result<Value, String> {
