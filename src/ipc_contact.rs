@@ -20,7 +20,16 @@ impl Worker {
         let executable = std::env::var_os("KTF_IPC_PYTHON").ok_or("KTF_IPC_PYTHON missing")?;
         let mut command = Command::new(executable);
         command
-            .args(["-B", "-u", "-c", include_str!("../tools/ipc/worker.py")])
+            .args([
+                "-B",
+                "-u",
+                "-c",
+                concat!(
+                    include_str!("../tools/ipc/local_volume.py"),
+                    "\n",
+                    include_str!("../tools/ipc/worker.py")
+                ),
+            ])
             .env("OPENBLAS_NUM_THREADS", "1")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped());

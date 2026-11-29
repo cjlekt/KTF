@@ -5,6 +5,7 @@ import ipctk as ipc
 import numpy as np
 
 from worker import Tissue
+from local_volume import LocalVolume
 
 
 class TissueTest(unittest.TestCase):
@@ -35,6 +36,24 @@ class TissueTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.solver.advance(requested)
         np.testing.assert_array_equal(self.solver.positions, self.start)
+
+    def test_local_volume_reference_and_derivatives(self):
+        volume = LocalVolume(self.start, [[0, 1, 2]], np.ones(6))
+        anchors = volume.anchors(self.start)
+        at_rest, _ = volume.terms(self.start, anchors)
+        np.testing.assert_allclose(at_rest, 0., atol=1e-12)
+        x = self.start.copy()
+        x[:3, 2] -= .02
+        terms = volume.terms(x, anchors)
+        self.assertLess(terms[0][0], 0.)
+        gradient = np.zeros_like(x)
+        hessian = volume.derivatives(terms, gradient)
+        self.assertGreaterEqual(np.linalg.eigvalsh(hessian.toarray()).min(), -1e-12)
+        direction = np.arange(x.size).reshape(x.shape) * .01
+        delta = 1e-6
+        plus = volume.energy(volume.terms(x + delta * direction, anchors))
+        minus = volume.energy(volume.terms(x - delta * direction, anchors))
+        self.assertAlmostEqual((plus-minus)/(2*delta), np.sum(gradient*direction), places=7)
 
 
 if __name__ == "__main__":

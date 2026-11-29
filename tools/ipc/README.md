@@ -43,3 +43,18 @@ cargo test --release --locked ipc_imported_pose -- --ignored --nocapture
 ```
 
 Newton полезен как пример архитектуры GPU-решателя на Warp. PPF демонстрирует разделение решателя и CPU, ROCm и CUDA-бэкендов. libuipc показывает полную энерго-ориентированную архитектуру IPC с CUDA-бэкендом. Для первой проверки достаточно процессорных компонентов IPC Toolkit. GPU-порты требуют измерений после проверки корректности. [Newton](https://github.com/newton-physics/newton) · [PPF](https://github.com/st-tech/ppf-contact-solver) · [libuipc](https://github.com/spiriMirror/libuipc)
+
+## KTF-027
+
+`KTF_IPC_TISSUE=1` включает натяжение и сжатие относительно исходных рёбер, локальный объёмный член и трение. Обычный эксперимент IPC доступен без этой переменной. Контактные области, LBVH, барьер, CCD и проверка выходных координат общие для обоих режимов. Трение вычисляет `FrictionPotential` из IPC Toolkit, с касательными ограничениями и нагрузками последнего принятого шага. Коэффициент 0,08 — экспериментальная настройка. [IPC Toolkit](https://ipctk.xyz/)
+
+`LocalVolume` использует знаковую формулу объёма тетраэдра из `src/tissue_solver.rs`. Три вершины принадлежат ткани, а внутренняя точка приблизительно следует анатомической опоре. Толщина и жёсткость зависят от существующей податливости. Показатели описывают эти локальные прокси. Для закона Stable Neo-Hookean с контролем инверсии нужна согласованная внутренняя сетка с проверкой качества. У libuipc есть такая материальная модель, PPF даёт образец ограничений оболочки, а Newton — совместной симуляции твёрдых тел, оболочек и мягких объёмов. Здесь их код и бэкенды не подключены. [Stable Neo-Hookean в libuipc](https://github.com/spiriMirror/libuipc) · [Оболочки PPF](https://github.com/st-tech/ppf-contact-solver/blob/main/articles/eigensys.md) · [Пример Newton](https://github.com/newton-physics/newton/blob/main/newton/examples/multiphysics/example_softbody_dropping_to_cloth.py)
+
+`ktf --ipc-audit MODEL OUTPUT_DIRECTORY` записывает фактические кадры окна KTF, позы и измерения до и после решения. Папка прогона должна отсутствовать до запуска. `run_audit.ps1` запускает оба режима и создаёт новую папку отчёта. Скрипт принимает JSON с текстовыми полями `architecture`, `step` и списками `changes`, `observations`, `tests`, `limits`, `conclusion`. Эти поля предназначены для выводов после просмотра материала. Метрики и подписи кадров берутся из JSONL. Для отчёта нужен `reportlab`, для сборки MP4 укажите путь к `ffmpeg`.
+
+```powershell
+./tools/ipc/run_audit.ps1 -KtfExe 'D:\KTF\work\ui-target\release\ktf.exe' `
+  -Model 'D:\женские тела\жт скелет KTF.glb' -Summary 'D:\KTF\reports\summary.json'
+```
+
+Поза, время и контакты идут в `metrics.jsonl`, параметры камеры — в `views.jsonl`. Кадры `*-front.png` образуют непрерывную последовательность. Видео собирается с частотой показа 12 кадров/с. Время вычислений записано отдельно для каждой позы. Расчёт по запросу позы не использует фиксированный физический шаг в секундах.

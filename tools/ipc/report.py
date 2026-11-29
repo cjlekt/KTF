@@ -1,7 +1,9 @@
 """Build a Russian KTF report from local WGPU captures and JSONL metrics."""
 import argparse
+from io import BytesIO
 import json
 import os
+import subprocess
 from pathlib import Path
 from statistics import median
 from xml.sax.saxutils import escape
@@ -51,13 +53,16 @@ def build(root):
 
     def table(data, widths):
         result = Table(data, colWidths=widths, repeatRows=1, hAlign="LEFT")
-        result.setStyle(TableStyle([
+        commands = [
             ("FONTNAME", (0, 0), (-1, -1), "KTF"),
             ("FONTSIZE", (0, 0), (-1, -1), 8),
             ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#dce9ef")),
             ("VALIGN", (0, 0), (-1, -1), "TOP"),
             ("LINEBELOW", (0, 0), (-1, 0), .5, colors.HexColor("#7f989f")),
-        ]))
+        ]
+        if any(isinstance(cell, Image) for row in data for cell in row):
+            commands.append(("NOSPLIT", (0, 0), (-1, -1)))
+        result.setStyle(TableStyle(commands))
         story.extend([result, Spacer(1, 7)])
 
     def metric(row, key, fmt=".3f"):
@@ -122,7 +127,8 @@ def build(root):
             f"Пик {max(r['ms'] for r in series):.0f} мс. "
             f"Максимум пересечений в кадре {max(r['output']['crossings'] for r in series)}.")
     for title, read in (("Время полного шага, мс", lambda r: r["ms"]),
-                        ("Максимальное отношение длины ребра", lambda r: r["output"]["edge"][2])):
+                        ("Максимальное отношение длины ребра", lambda r: r["output"]["edge"][2]),
+                        ("Контактные ограничения", lambda r: r["solver"]["contacts"])):
         add(title, "Heading2")
         figure = Drawing(462, 135)
         chart = LinePlot()
@@ -137,7 +143,9 @@ def build(root):
         solver = test[36]["solver"]
         profile = solver.get("profile_ms", {})
         if profile:
-            add("Разбивка Z=−120°. " + ", ".join(f"{k} {v:.0f} мс" for k, v in profile.items()))
+            names = {"contact_energy": "начальный поиск и барьер", "derivatives": "производные и матрица",
+                     "linear_solve": "линейный решатель", "ccd": "CCD", "line_search": "поиск шага"}
+            add("Разбивка Z=−120°. " + ", ".join(f"{names[k]} {v:.0f} мс" for k, v in profile.items()))
         for heading, key in (("Скелетная опора", "volume_input"), ("После IPC", "volume_output")):
             measure = solver.get(key)
             if measure:
@@ -153,12 +161,35 @@ def build(root):
     for item in config["conclusion"]:
         add(item)
     output = root / "KTF-027.pdf"
+
+    def footer(canvas, document):
+        canvas.setFont("KTF", 9)
+        canvas.setFillColor(colors.HexColor("#526575"))
+        canvas.drawString(49, 30, "KTF-027 · Отчёт визуального и физического прогона")
+        canvas.drawRightString(document.pagesize[0] - 49, 30, str(document.page))
+
+    buffer = BytesIO()
+    SimpleDocTemplate(buffer, title="KTF-027 · Физика мягких тканей",
+                      leftMargin=49, rightMargin=49, topMargin=56, bottomMargin=52
+                      ).build(story, onFirstPage=footer, onLaterPages=footer)
     with output.open("xb") as file:
-        SimpleDocTemplate(file, title="KTF-027 · Физика мягких тканей",
-                          leftMargin=49, rightMargin=49).build(story)
+        file.write(buffer.getbuffer())
+
+
+def encode(root, ffmpeg):
+    config = json.loads((root / "run.json").read_text(encoding="utf-8-sig"))
+    for name in ("baseline", "candidate"):
+        frames = root / config[name]
+        subprocess.run([str(ffmpeg), "-nostdin", "-n", "-loglevel", "error",
+                        "-framerate", "12", "-i", str(frames / "%03d-front.png"),
+                        "-c:v", "libx264", "-pix_fmt", "yuv420p", str(root / f"{name}.mp4")], check=True)
 
 
 if __name__ == "__main__":
     cli = argparse.ArgumentParser(description=__doc__)
     cli.add_argument("report_directory", type=Path)
-    build(cli.parse_args().report_directory)
+    cli.add_argument("--ffmpeg", type=Path)
+    args = cli.parse_args()
+    build(args.report_directory)
+    if args.ffmpeg:
+        encode(args.report_directory, args.ffmpeg)

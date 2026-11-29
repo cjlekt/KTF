@@ -11,10 +11,11 @@ struct Audit {
     viewer: Viewer,
     output: PathBuf,
     log: fs::File,
+    views: fs::File,
     poses: Vec<(String, Vec3)>,
     pose_index: usize,
     shots: Vec<&'static str>,
-    pending: Option<(String, Instant)>,
+    pending: Option<(String, Instant, bool)>,
     error: std::sync::Arc<std::sync::Mutex<Option<String>>>,
 }
 
@@ -126,7 +127,7 @@ impl Audit {
         ctx: &egui::Context,
         frame: &mut eframe::Frame,
     ) -> Result<(), String> {
-        if let Some((name, start)) = &self.pending {
+        if let Some((name, start, requested)) = &mut self.pending {
             let image = ctx.input(|i| {
                 i.events.iter().find_map(|e| {
                     if let egui::Event::Screenshot {
@@ -141,6 +142,9 @@ impl Audit {
                 })
             });
             if let Some(image) = image {
+                if image.pixels.iter().all(|p| *p == image.pixels[0]) {
+                    return Err(format!("Empty WGPU capture: {name}"));
+                }
                 let bytes: Vec<u8> = image.pixels.iter().flat_map(|p| p.to_array()).collect();
                 image::save_buffer(
                     self.output.join(format!("{name}.png")),
@@ -157,6 +161,13 @@ impl Audit {
             } else {
                 if start.elapsed() > Duration::from_secs(20) {
                     return Err(format!("Screenshot timeout: {name}"));
+                }
+                eframe::App::update(&mut self.viewer, ctx, frame);
+                if !*requested {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(egui::UserData::new(
+                        name.clone(),
+                    )));
+                    *requested = true;
                 }
                 ctx.request_repaint();
                 return Ok(());
@@ -195,6 +206,10 @@ impl Audit {
             _ => (0.0, 0.05),
         };
         camera.orbit(Vec2::new((0.12 - yaw) / 0.009, (pitch - 0.05) / 0.009));
+        let info = json!({"frame":self.pose_index,"view":shot,"yaw_radians":yaw,
+            "pitch_radians":pitch,"target":camera.target.to_array(),
+            "distance":camera.position().distance(camera.target),"window_points":[1200,800]});
+        writeln!(self.views, "{info}").map_err(|e| e.to_string())?;
         self.viewer.camera = camera;
         self.viewer.show_polygon_strain = shot == "grid";
         self.viewer.polygon_layout = None;
@@ -206,10 +221,7 @@ impl Audit {
         render::set_imported_materials(&self.viewer.renderer, &model.rig.appearance);
         eframe::App::update(&mut self.viewer, ctx, frame);
         let name = format!("{:03}-{shot}", self.pose_index);
-        ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(egui::UserData::new(
-            name.clone(),
-        )));
-        self.pending = Some((name, Instant::now()));
+        self.pending = Some((name, Instant::now(), false));
         ctx.request_repaint();
         Ok(())
     }
@@ -230,6 +242,7 @@ pub(crate) fn run(model: PathBuf, output: PathBuf) -> Result<(), Box<dyn std::er
     }
     fs::create_dir(&output)?;
     let log = fs::File::create(output.join("metrics.jsonl"))?;
+    let views = fs::File::create(output.join("views.jsonl"))?;
     let error = std::sync::Arc::new(std::sync::Mutex::new(None));
     let shared_error = error.clone();
     let options = eframe::NativeOptions {
@@ -246,6 +259,7 @@ pub(crate) fn run(model: PathBuf, output: PathBuf) -> Result<(), Box<dyn std::er
                 viewer: Viewer::new(cc, &model),
                 output,
                 log,
+                views,
                 poses: poses(),
                 pose_index: 0,
                 shots: Vec::new(),
