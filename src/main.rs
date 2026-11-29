@@ -4,6 +4,7 @@ mod camera;
 mod data;
 mod dynamic_normals;
 mod imported_rig;
+mod ipc_contact;
 mod microstructure;
 mod model_view;
 mod motion;

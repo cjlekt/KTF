@@ -158,6 +158,8 @@ pub(crate) struct BodyContact {
 
     chest_faces: Vec<[usize; 3]>,
     contact_edges: Vec<[usize; 2]>,
+    ipc: std::cell::RefCell<Option<crate::ipc_contact::Worker>>,
+    ipc_status: std::cell::RefCell<String>,
     contact_mobility: Vec<f32>,
     previous_surface: std::cell::RefCell<Vec<Vec3>>,
     fallback_iterations: std::cell::Cell<usize>,
@@ -278,6 +280,8 @@ impl BodyContact {
 
             chest_faces,
             contact_edges: contact_edges.into_iter().collect(),
+            ipc: Default::default(),
+            ipc_status: Default::default(),
             contact_mobility,
             previous_surface: Default::default(),
             fallback_iterations: Default::default(),
@@ -661,12 +665,41 @@ impl BodyContact {
         quality
     }
 
+    fn advance_ipc(&self, surface: &Surface, points: &mut [Vec3]) {
+        if self.chest_faces.is_empty() || self.triangles.is_empty() {
+            return;
+        }
+        let mut state = self.ipc.borrow_mut();
+        let result = (|| {
+            if state.is_none() {
+                use crate::ipc_contact::xyz;
+                let init = serde_json::json!({
+                    "rest": xyz(&surface.rest), "start": xyz(&surface.rest),
+                    "links": self.contact_edges, "mobility": self.contact_mobility,
+                    "chest": self.chest_faces, "limb": self.triangles,
+                });
+                *state = Some(crate::ipc_contact::Worker::start(init, &surface.rest)?);
+            }
+            state.as_mut().expect("initialized IPC").advance(points)
+        })();
+        if let Some(worker) = state.as_ref() {
+            points.copy_from_slice(&worker.last);
+        } else {
+            points.copy_from_slice(&surface.rest);
+        }
+        *self.ipc_status.borrow_mut() = result.unwrap_or_else(|err| format!("IPC · {err}"));
+    }
+
     pub(crate) fn advance_imported(
         &self,
         surface: &Surface,
         points: &mut [Vec3],
         enabled: bool,
     ) -> usize {
+        if crate::ipc_contact::enabled() {
+            self.advance_ipc(surface, points);
+            return 0;
+        }
         let mut previous = self.previous_surface.borrow_mut();
         self.contact_quality.set(ContactQuality::default());
         self.fallback_iterations.set(0);
@@ -1128,6 +1161,12 @@ impl Model {
 
     fn posed_body(&mut self) -> Vec<Vec3> {
         let mut points = self.surface_with_drivers();
+        if crate::ipc_contact::enabled() {
+            if let Some(worker) = self.leg_contact.ipc.borrow().as_ref() {
+                points.copy_from_slice(&worker.last);
+            }
+            return points;
+        }
         self.leg_contact
             .contact_quality
             .set(ContactQuality::default());
@@ -1156,6 +1195,10 @@ impl Model {
         let girdle = self.rig.shoulder_girdle_offsets(self.arms, &self.offsets);
         let requested = girdle.as_deref().unwrap_or(&self.offsets);
         let mut before = self.rig.evaluate(None, 0.0, requested);
+        if crate::ipc_contact::enabled() {
+            self.gravity.apply(&mut before);
+            return before;
+        }
         let mut center = Vec3::ZERO;
         let mut weight = 0.0;
         for (&p, &w) in self.surface.rest.iter().zip(&self.gravity.weights) {
@@ -1525,6 +1568,7 @@ impl eframe::App for Viewer {
                         ui.add(egui::Slider::new(&mut self.radius, 0.08..=0.40).text("Радиус"));
                     }
                     if let Some(joint) = model.joint {
+                        let experimental_ipc = crate::ipc_contact::enabled();
                         changed |= ui
                             .checkbox(&mut model.rig.preserve_volume, "Сохранение объёма")
                             .changed();
@@ -1537,8 +1581,8 @@ impl eframe::App for Viewer {
                             changed = true;
                         }
                         if model.breasts.iter().any(Option::is_some) {
-                            changed |= ui
-                                .checkbox(&mut model.adaptive, "Адаптивные веса груди")
+                            changed |= ui.add_enabled(!experimental_ipc,
+                                egui::Checkbox::new(&mut model.adaptive, "Адаптивные веса груди"))
                                 .changed();
                             ui.horizontal(|ui| {
                                 ui.label("Грудь");
@@ -1584,7 +1628,7 @@ impl eframe::App for Viewer {
                             .changed();
                         if model.gravity.weights.iter().any(|&w| w > 0.0) {
                             changed |= ui
-                                .add(
+                                .add_enabled(!experimental_ipc,
                                     egui::Slider::new(
                                         &mut model.leg_contact.chest_pressure,
                                         0.0..=2.0,
@@ -1592,15 +1636,18 @@ impl eframe::App for Viewer {
                                     .text("Податливость груди"),
                                 )
                                 .changed();
-                            ui.horizontal(|ui| {
+                            ui.add_enabled_ui(!experimental_ipc, |ui| ui.horizontal(|ui| {
                                 ui.label("Отталкивание");
                                 for (value, label) in [(0.0, "0"), (0.2, "0,2"), (0.5, "0,5")] {
                                     changed |= ui.selectable_value(&mut model.leg_contact.repulsion, value, label)
                                         .on_hover_text("Сила дополнительной коррекции пересечений руки и груди")
                                         .changed();
                                 }
-                            });
+                            }));
                             ui.checkbox(&mut self.show_chest_mask, "Показать маску груди");
+                        }
+                        if experimental_ipc {
+                            ui.label(model.leg_contact.ipc_status.borrow().as_str());
                         }
                         if model.leg_contact.contact_quality.get().crossings != 0 {
                             ui.colored_label(egui::Color32::YELLOW, "Осталось пересечение руки и груди");
@@ -1879,14 +1926,12 @@ mod tests {
         assert_eq!(edge_face_depth(edges, [Vec3::ZERO; 3]), 0.0);
     }
 
-    #[test]
-    #[ignore = "requires KTF_CONTACT_MODEL"]
-    fn hard_arm_contact_keeps_the_final_mesh_separated() {
+    fn contact_model() -> (std::path::PathBuf, Model) {
         let path = std::path::PathBuf::from(std::env::var_os("KTF_CONTACT_MODEL").unwrap())
             .with_file_name("жт скелет KTF.glb");
         let (rig, surface) = ImportedRig::load(&path).unwrap();
         let mask = vec![0.0; surface.rest.len()];
-        let mut model = Model {
+        let model = Model {
             paint: PosePaint::default(),
             adaptive: true,
             bindings: rig.tissue_bindings(rig.breast_joints()),
@@ -1903,6 +1948,44 @@ mod tests {
             rig,
             surface,
         };
+        (path, model)
+    }
+
+    #[test]
+    #[ignore = "requires KTF_CONTACT_MODEL and KTF_IPC_PYTHON"]
+    fn ipc_imported_pose_progresses_without_crossings_or_excessive_stretch() {
+        assert!(crate::ipc_contact::enabled());
+        let (_, mut model) = contact_model();
+        let shoulder = model.arms[0].unwrap();
+        let approach = (1..=8).map(|i| Vec3::new(0.0, -10.0 * i as f32, 0.0));
+        let angles = (1..=12).map(|i| -5.0 * i as f32)
+            .chain([-61.0, -62.0, -63.0, -64.0, -65.0])
+            .chain((14..=24).map(|i| -5.0 * i as f32));
+        for request in approach.chain(angles.map(|z| Vec3::new(0.0, -80.0, z))) {
+            model.offsets[shoulder] = request;
+            let start = std::time::Instant::now();
+            model.pose();
+            let elapsed = start.elapsed();
+            let status = model.leg_contact.ipc_status.borrow();
+            assert!(status.contains("RMS"), "IPC failed at {request}: {status}");
+            let worker = model.leg_contact.ipc.borrow();
+            let points = &worker.as_ref().unwrap().last;
+            let quality = model.leg_contact.contact_quality(&model.surface, &model.surface.rest, points);
+            let ratio = model.leg_contact.contact_edges.iter().filter_map(|&[a, b]| {
+                let rest = model.surface.rest[a].distance(model.surface.rest[b]);
+                (rest > 0.008).then(|| points[a].distance(points[b]) / rest)
+            }).fold(1.0_f32, f32::max);
+            println!("{request}: crossings {}, depth {:.5}, gap {:?}, edge ratio {ratio:.3}, {status}, total {elapsed:?}",
+                quality.crossings, quality.signed_depth, quality.surface_gap);
+            assert_eq!(quality.crossings, 0, "IPC at {request}");
+            assert!(ratio < 4.0, "contact-induced elongation at {request}: {ratio}");
+        }
+    }
+
+    #[test]
+    #[ignore = "requires KTF_CONTACT_MODEL, run with experimental IPC disabled"]
+    fn hard_arm_contact_keeps_the_final_mesh_separated() {
+        let (path, mut model) = contact_model();
         let shoulder = model.arms[0].unwrap();
         let rest = model.posed_body();
         assert!(!model.leg_contact.crosses_chest(&model.surface, &rest));
