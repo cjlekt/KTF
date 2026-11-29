@@ -17,6 +17,10 @@ use crate::{
     strain::StrainView,
 };
 
+mod core_tasks;
+pub(crate) mod audit;
+use core_tasks::{EditorOwner, SceneSlot, Step};
+
 type Scene = (Simulation, ViewMesh, Camera, Sculpt);
 type ImportResult = Result<(ImportedRig, Surface), String>;
 
@@ -36,7 +40,7 @@ struct MotionTest {
     muscles: [MusclePair; 4],
     firmness: Vec<f32>,
     bend_zones: Vec<f32>,
-    settings: Option<[u32; 6]>,
+    settings: Option<[u32; 7]>,
     cpu_ms: [f64; 5],
     rms: f32,
     peak: f32,
@@ -275,7 +279,7 @@ struct DsnControls {
 
 struct ViewMesh {
     display: DisplayMesh,
-    dsn: DynamicNormals,
+    dsn: SceneSlot<DynamicNormals>,
     strain_values: Vec<f32>,
     thickness: Vec<f32>,
     optical_samples: Vec<Vec3>,
@@ -294,7 +298,7 @@ impl ViewMesh {
         };
         let mut mesh = Self {
             display,
-            dsn: DynamicNormals::new(&sim.surface),
+            dsn: SceneSlot::new(DynamicNormals::new(&sim.surface)),
             strain_values: Vec::with_capacity(sim.positions.len()),
             thickness: estimate_thickness(&sim.surface),
             optical_samples: Vec::with_capacity(sim.positions.len()),
@@ -420,7 +424,11 @@ pub struct Editor {
     stroke_surface: Option<Vec<Vec3>>,
     smooth_baseline: Vec<Vec3>,
     video_study: crate::video_study::VideoStudy,
-    simulation: Simulation,
+    simulation: SceneSlot<Simulation>,
+    owner: Option<EditorOwner>,
+    next_step: Option<Step>,
+    last_display: Option<render::Display>,
+    last_viewport: Option<Rect>,
     mesh: ViewMesh,
     standby: Option<Scene>,
     import_return: Option<Scene>,
@@ -477,7 +485,11 @@ impl Editor {
             sculpt_preview: None,
             stroke_surface: None,
             smooth_baseline: Vec::new(),
-            simulation,
+            simulation: SceneSlot::new(simulation),
+            owner: None,
+            next_step: None,
+            last_display: None,
+            last_viewport: None,
             mesh,
             camera: Camera::for_body(),
             standby: None,
@@ -856,7 +868,9 @@ impl Editor {
         self.sculpt_preview = None;
         std::mem::swap(&mut self.sculpt, &mut sculpt);
         self.sculpt.enabled = false;
-        std::mem::swap(&mut self.simulation, &mut simulation);
+        std::mem::swap(&mut *self.simulation, &mut simulation);
+        self.next_step = None;
+        self.last_display = None;
         std::mem::swap(&mut self.mesh, &mut mesh);
         std::mem::swap(&mut self.camera, &mut camera);
         let (vertices, indices) = self.mesh.buffers();
@@ -1202,7 +1216,7 @@ impl Editor {
             ui.checkbox(&mut layers.muscle, "Muscles");
             ui.checkbox(&mut layers.soft, "Soft tissues");
             ui.checkbox(&mut layers.skin, "Skin");
-            ui.checkbox(&mut layers.dsn, "DSN");
+            self.dirty |= ui.checkbox(&mut layers.dsn, "DSN").changed();
         });
         ui.checkbox(&mut self.show_rig, "Show skeleton");
         egui::CollapsingHeader::new("CPU timing").show(ui, |ui| {
@@ -1330,24 +1344,17 @@ impl Editor {
         let end = actor.test.frame_count(&actor.rig);
         let test = &mut actor.test;
         let material = &self.simulation.material;
-        let mask_signature = self
-            .simulation
-            .mask
-            .iter()
-            .fold(2166136261u32, |sum, weight| {
-                (sum ^ weight.to_bits()).wrapping_mul(16777619)
-            });
         let layer_bits = u32::from(test.layers.muscle)
             | (u32::from(test.layers.soft) << 1)
-            | (u32::from(test.layers.skin) << 2)
-            | (u32::from(test.layers.dsn) << 3);
+            | (u32::from(test.layers.skin) << 2);
         let inputs = [
             material.stiffness.to_bits(),
             material.recovery.to_bits(),
             material.damping.to_bits(),
             self.simulation.mobility_offset.to_bits(),
-            self.dsn.elasticity.to_bits(),
-            mask_signature ^ layer_bits.rotate_left(12),
+            self.simulation.fiber_tension.to_bits(),
+            self.simulation.mask_revision,
+            layer_bits,
         ];
         if test.settings != Some(inputs) {
             test.settings = Some(inputs);
@@ -1359,53 +1366,8 @@ impl Editor {
         if test.frame.is_some_and(|frame| frame > test.target) {
             test.frame = None;
         }
-        if test.frame.is_none() {
-            self.mesh.dsn.reset_history();
-        }
-        for _ in 0..4 {
-            if test.frame == Some(test.target) {
-                break;
-            }
-            let frame = test.frame.map_or(0, |prior| prior + 1);
-            if !test.physics_frame(&mut actor.rig, &actor.retarget, &mut self.simulation, frame) {
-                test.playing = false;
-                test.enabled = false;
-                actor.pose_dirty = true;
-                let directory = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("work");
-                let report = format!(
-                    "Animation test failed\nModel: {}\nSource: {:?}\nFrame: {}\nLayers: {:?}\nInputs: {:?}\n",
-                    actor.rig.name, test.source, frame, test.layers, inputs,
-                );
-                let saved = std::fs::create_dir_all(&directory)
-                    .and_then(|_| {
-                        std::fs::write(directory.join("animation-test-error.txt"), report)
-                    })
-                    .is_ok();
-                self.import_error = Some(if saved {
-                    "Invalid test pose. See work/animation-test-error.txt.".into()
-                } else {
-                    "Invalid pose during animation test.".into()
-                });
-                return;
-            }
-            let start = std::time::Instant::now();
-            if test.layers.dsn {
-                self.mesh.dsn.measure(
-                    &self.simulation.surface,
-                    &self.simulation.positions,
-                    &self.simulation.material,
-                    &self.simulation.mask,
-                    self.dsn.elasticity,
-                );
-                self.mesh.dsn.restrict_animated_folds(&test.bend_zones);
-                self.mesh.dsn.advance(
-                    &self.simulation.material,
-                    &self.simulation.mask,
-                    1.0 / FPS as f32,
-                );
-            }
-            test.cpu_ms[4] = start.elapsed().as_secs_f64() * 1000.0;
-            self.dirty = true;
+        if test.frame != Some(test.target) {
+            self.next_step = Some(Step::Animation { elasticity: self.dsn.elasticity, inputs });
         }
     }
 
@@ -1426,14 +1388,7 @@ impl Editor {
             }
         }
         if actor.pose_dirty {
-            let support = actor.evaluate_support(&self.simulation.surface);
-            actor.pose_dirty = false;
-            if self.simulation.set_imported_support(support) {
-                self.dirty = true;
-            } else {
-                actor.playing = false;
-                self.import_error = Some("The rig produced an invalid pose.".into());
-            }
+            self.next_step = Some(Step::Support);
         }
     }
 
@@ -1757,6 +1712,7 @@ impl Editor {
         if rect.width() < 2.0 || rect.height() < 2.0 {
             return;
         }
+        self.last_viewport = Some(rect);
         let aspect = rect.width() / rect.height();
         let hover = ui
             .ctx()
@@ -1995,14 +1951,15 @@ impl Editor {
         }
         if !self.sculpt.enabled && !testing && self.running && self.active {
             self.accumulated += elapsed.min(0.05);
-            while self.accumulated >= STEP {
-                self.simulation
-                    .step(self.drag.as_ref().map(|drag| &drag.grab));
-                self.accumulated -= STEP;
-                self.dirty = true;
-            }
-            if self.drag.is_none() && self.simulation.is_settled() {
-                self.reset();
+            if self.next_step.is_none() {
+                let mut count = 0;
+                while self.accumulated >= STEP {
+                    self.accumulated -= STEP;
+                    count += 1;
+                }
+                if count != 0 || self.drag.is_none() {
+                    self.next_step = Some(Step::Interact { count });
+                }
             }
         }
 
@@ -2115,13 +2072,7 @@ impl Editor {
                 );
             }
         }
-        render::draw(
-            &painter,
-            rect,
-            upload.then_some(self.mesh.buffers().0),
-            self.camera.view_projection(aspect),
-            self.camera.position(),
-            render::Display {
+        let display = render::Display {
                 body,
                 grid: self.grid,
                 mask: body
@@ -2135,7 +2086,13 @@ impl Editor {
                 strain: strain.enabled(),
                 polygon_strain: false,
                 lighting,
-            },
+            };
+        self.last_display = Some(display);
+        if upload {
+            render::upload(&self.renderer, self.mesh.buffers().0, true);
+        }
+        render::draw(
+            &painter, rect, self.camera.view_projection(aspect), self.camera.position(), display,
         );
         self.dirty = false;
         if body && self.show_rig {
@@ -2198,6 +2155,31 @@ impl Editor {
         if self.drag.is_some() {
             ui.output_mut(|out| out.cursor_icon = egui::CursorIcon::Grabbing);
         }
+    }
+
+    fn waiting_viewport(&mut self, ctx: &egui::Context) {
+        egui::CentralPanel::default().show(ctx, |ui| {
+            let bounds = ui.max_rect();
+            let rect = self.last_viewport.unwrap_or(bounds).intersect(bounds);
+            let camera = ui.allocate_rect(rect, Sense::drag());
+            let delta = camera.drag_delta();
+            if camera.dragged_by(egui::PointerButton::Secondary) {
+                self.camera.orbit(Vec2f::new(delta.x, delta.y));
+            } else if camera.dragged_by(egui::PointerButton::Middle) {
+                self.camera.pan(Vec2f::new(delta.x, delta.y), rect.height());
+            }
+            if camera.hovered() {
+                self.camera.zoom(ctx.input(|input| input.raw_scroll_delta.y));
+            }
+            let painter = ui.painter_at(rect);
+            backdrop(&painter, rect);
+            if let Some(display) = self.last_display {
+                render::draw(&painter, rect, self.camera.view_projection(rect.aspect_ratio()),
+                             self.camera.position(), display);
+            }
+            ui.label(self.import_error.as_deref().unwrap_or("Solving physical step…"));
+        });
+        ctx.request_repaint_after(std::time::Duration::from_millis(16));
     }
 }
 fn draw_skeleton(
@@ -2265,6 +2247,11 @@ impl eframe::App for Editor {
                 }
             }
         }
+        self.poll_work();
+        if self.simulation.is_empty() {
+            self.waiting_viewport(ctx);
+            return;
+        }
         self.poll_import(ctx);
         self.toolbar(ctx);
         self.sidebar(ctx);
@@ -2309,6 +2296,7 @@ impl eframe::App for Editor {
                 self.viewport(ui, elapsed);
             });
         self.video_study.show(ctx);
+        self.start_work(ctx);
         ctx.request_repaint();
     }
 }

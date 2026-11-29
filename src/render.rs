@@ -528,7 +528,6 @@ pub fn upload(state: &egui_wgpu::RenderState, vertices: &[Vertex], parallel: boo
 pub fn draw(
     painter: &egui::Painter,
     rect: egui::Rect,
-    vertices: Option<&[Vertex]>,
     view_projection: Mat4,
     eye: Vec3,
     display: Display,
@@ -536,7 +535,6 @@ pub fn draw(
     painter.add(egui_wgpu::Callback::new_paint_callback(
         rect,
         DrawSurface {
-            updates: vertices.map(<[Vertex]>::to_vec),
             view_projection,
             eye,
             display,
@@ -546,7 +544,6 @@ pub fn draw(
 }
 
 struct DrawSurface {
-    updates: Option<Vec<Vertex>>,
     view_projection: Mat4,
     eye: Vec3,
     display: Display,
@@ -565,9 +562,6 @@ impl egui_wgpu::CallbackTrait for DrawSurface {
         let gpu = resources
             .get_mut::<Resources>()
             .expect("KTF renderer is initialized");
-        if let Some(vertices) = &self.updates {
-            gpu.upload(queue, vertices, false);
-        }
         let lamp = Quat::from_rotation_y(self.display.lighting.angle_degrees.to_radians())
             * self.view_projection.row(3).truncate().normalize_or_zero();
         let uniforms = Uniforms {

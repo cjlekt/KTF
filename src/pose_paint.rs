@@ -186,7 +186,6 @@ impl PosePaint {
 impl Model {
     fn start_paint(&mut self, eye: Vec3, ray: Vec3) {
         self.contact = None;
-        let bare = self.base_body();
         let base = self.posed_body();
         let layer = self.paint.relief as usize;
         let mut preview = base.clone();
@@ -198,7 +197,7 @@ impl Model {
                 *p += d;
             }
         }
-        self.paint.smooth_target = if layer == 1 { base.clone() } else { bare };
+        self.paint.smooth_target = if layer == 1 { base.clone() } else { self.base_body() };
         self.paint.base = base;
         if self.paint.sim.is_none() {
             self.paint.sim = Some(crate::physics::Simulation::imported(self.author_surface()));
@@ -247,18 +246,21 @@ impl Model {
         }
     }
     fn finish_paint(&mut self, commit: bool) {
-        self.record_paint(commit);
-        self.pose();
+        if self.record_paint(commit) && !self.paint.relief {
+            self.pose();
+        } else {
+            self.refresh_published_mesh();
+        }
     }
 
-    fn record_paint(&mut self, commit: bool) {
+    fn record_paint(&mut self, commit: bool) -> bool {
         let stroke = self.paint.stroke.take().unwrap();
         let changes = stroke.finish(&mut self.paint.sim.as_mut().unwrap().positions, commit);
-        if !changes.is_empty() {
-            if let Some(local) = self.rig.unpose_sculpt(&changes) {
-                self.paint.layers[self.paint.relief as usize]
-                    .record_driver(self.rig.driver_pose(), &local);
-            }
+        if changes.is_empty() {
+            return false;
         }
+        let Some(local) = self.rig.unpose_sculpt(&changes) else { return false; };
+        self.paint.layers[self.paint.relief as usize].record_driver(self.rig.driver_pose(), &local);
+        true
     }
 }

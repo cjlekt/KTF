@@ -1,4 +1,4 @@
-//! Owns one imported IPC simulation per scene. Rendering holds moved, checked snapshots.
+//! Bounded ownership transfer for physical work. Rendering consumes completed revisions.
 use crate::ipc_contact::Worker;
 use glam::Vec3;
 use serde_json::Value;
@@ -14,16 +14,36 @@ use std::{
 static NEXT_SCENE: AtomicU64 = AtomicU64::new(1);
 static POOL: OnceLock<Option<rayon::ThreadPool>> = OnceLock::new();
 
+pub(crate) struct Budget {
+    pub rust: usize,
+    pub native: usize,
+    pub blas: usize,
+}
+
+pub(crate) fn budget() -> &'static Budget {
+    static BUDGET: OnceLock<Budget> = OnceLock::new();
+    BUDGET.get_or_init(|| {
+        let available = std::thread::available_parallelism().map_or(1, usize::from);
+        let limit = |key, fallback| {
+            std::env::var(key)
+                .ok()
+                .and_then(|n| n.parse::<usize>().ok())
+                .unwrap_or(fallback)
+                .clamp(1, available)
+        };
+        Budget {
+            rust: limit("KTF_CORE_THREADS", 2),
+            native: limit("KTF_NATIVE_THREADS", available),
+            // Foreign solvers can call BLAS within a native task.
+            blas: 1,
+        }
+    })
+}
+
 pub(crate) fn pool() -> Option<&'static rayon::ThreadPool> {
     POOL.get_or_init(|| {
-        let available = std::thread::available_parallelism().map_or(1, usize::from);
-        let workers = std::env::var("KTF_CORE_THREADS")
-            .ok()
-            .and_then(|n| n.parse::<usize>().ok())
-            .unwrap_or(2)
-            .clamp(1, available);
         rayon::ThreadPoolBuilder::new()
-            .num_threads(workers)
+            .num_threads(budget().rust)
             .thread_name(|i| format!("ktf-pool-{i}"))
             .build()
             .ok()
@@ -42,7 +62,6 @@ pub(crate) struct Revision {
 }
 
 struct Request {
-    revision: Revision,
     support: Vec<Vec3>,
     spare: Vec<Vec3>,
     submitted: Instant,
@@ -60,71 +79,111 @@ pub(crate) struct Frame {
     pub submitted: Instant,
 }
 
-type Reply = Result<Frame, String>;
+pub(crate) struct Core(Owner<Request, Frame>);
 
-pub(crate) struct Core {
+type Reply<T> = Result<T, String>;
+
+pub(crate) struct Owner<I, O> {
     scene: u64,
     next: u64,
     pending: Option<Revision>,
-    command: SyncSender<Request>,
-    result: Receiver<Reply>,
+    command: SyncSender<(Revision, I)>,
+    result: Receiver<(Revision, Reply<O>)>,
     cancel: Arc<AtomicBool>,
 }
 
 impl Core {
     pub fn start(
-        init: Value,
-        rest: Vec<Vec3>,
+        scene: crate::ipc_contact::ContactScene,
         repaint: eframe::egui::Context,
     ) -> Result<Self, String> {
-        let (command, inbox) = mpsc::sync_channel::<Request>(1);
+        let mut init = Some(scene);
+        let mut backend: Option<Box<dyn crate::ipc_contact::PoseBackend>> = None;
+        Owner::start(
+            "ktf-core",
+            repaint,
+            move |revision, request: Request, stop| {
+                let started = Instant::now();
+                if let Some(scene) = init.take() {
+                    backend = Some(Box::new(Worker::start_cancellable(
+                        scene.geometry(),
+                        stop.clone(),
+                    )?));
+                }
+                let backend = backend.as_mut().ok_or("IPC worker unavailable")?;
+                let (position, status, mut metrics) =
+                    backend.solve(&request.support, request.spare)?;
+                metrics["queue_ms"] = serde_json::json!(
+                    started.duration_since(request.queued).as_secs_f64() * 1000.0
+                );
+                metrics["support_ms"] = serde_json::json!(request.support_ms);
+                metrics["target_capacity_growth"] = serde_json::json!(request.target_growth);
+                Ok(Frame {
+                    revision,
+                    target: request.support,
+                    positions: position,
+                    status,
+                    metrics,
+                    submitted: request.submitted,
+                })
+            },
+        )
+        .map(Self)
+    }
+
+    pub fn busy(&self) -> bool {
+        self.0.busy()
+    }
+
+    pub fn submit(
+        &mut self,
+        support: Vec<Vec3>,
+        spare: Vec<Vec3>,
+        submitted: Instant,
+        old_capacity: usize,
+    ) -> Result<Revision, String> {
+        let queued = Instant::now();
+        let target_growth = support.capacity() != old_capacity;
+        self.0
+            .submit(Request {
+                support,
+                spare,
+                submitted,
+                queued,
+                target_growth,
+                support_ms: queued.duration_since(submitted).as_secs_f64() * 1000.0,
+            })
+            .map_err(|_| "Physics command could not be submitted".into())
+    }
+
+    pub fn poll(&mut self) -> Option<Reply<Frame>> {
+        self.0.poll()
+    }
+}
+
+impl<I: Send + 'static, O: Send + 'static> Owner<I, O> {
+    pub fn start(
+        name: &str,
+        repaint: eframe::egui::Context,
+        mut execute: impl FnMut(Revision, I, &Arc<AtomicBool>) -> Reply<O> + Send + 'static,
+    ) -> Result<Self, String> {
+        let (command, inbox) = mpsc::sync_channel(1);
         let (outbox, result) = mpsc::sync_channel(1);
         let cancel = Arc::new(AtomicBool::new(false));
         let stop = cancel.clone();
         std::thread::Builder::new()
-            .name("ktf-core".into())
+            .name(name.into())
             .spawn(move || {
-                // Launch lazily on the first command so startup is included in that command's latency.
-                let mut init = Some(init);
-                let mut worker = None;
-                while let Ok(request) = inbox.recv() {
+                while let Ok((revision, request)) = inbox.recv() {
                     if stop.load(Ordering::Acquire) {
                         break;
                     }
-                    let started = Instant::now();
-                    let reply = (|| {
-                        if let Some(init) = init.take() {
-                            worker = Some(Worker::start_cancellable(init, &rest, stop.clone())?);
-                        }
-                        let worker = worker.as_mut().ok_or("IPC worker unavailable")?;
-                        if request.spare.capacity() >= request.support.len() {
-                            worker.last = request.spare;
-                        }
-                        let status = worker.advance(&request.support)?;
-                        let positions = std::mem::take(&mut worker.last);
-                        let mut metrics = worker.audit_metrics().clone();
-                        metrics["queue_ms"] = serde_json::json!(
-                            started.duration_since(request.queued).as_secs_f64() * 1000.0
-                        );
-                        metrics["support_ms"] = serde_json::json!(request.support_ms);
-                        metrics["target_capacity_growth"] =
-                            serde_json::json!(request.target_growth);
-                        metrics["process_id"] = serde_json::json!(worker.process_id());
-                        Ok(Frame {
-                            revision: request.revision,
-                            target: request.support,
-                            positions,
-                            status,
-                            metrics,
-                            submitted: request.submitted,
-                        })
-                    })();
+                    let reply = execute(revision, request, &stop);
                     let failed = reply.is_err();
-                    if stop.load(Ordering::Acquire) || outbox.send(reply).is_err() {
+                    if stop.load(Ordering::Acquire) || outbox.send((revision, reply)).is_err() {
                         break;
                     }
                     repaint.request_repaint();
-                    // Retain the displayed checkpoint on failure. Reloading is an explicit new scene.
                     if failed {
                         break;
                     }
@@ -145,44 +204,31 @@ impl Core {
         self.pending.is_some()
     }
 
-    pub fn submit(
-        &mut self,
-        support: Vec<Vec3>,
-        spare: Vec<Vec3>,
-        submitted: Instant,
-        old_capacity: usize,
-    ) -> Result<Revision, String> {
+    // A rejected submission returns the scene buffers to the caller.
+    pub fn submit(&mut self, request: I) -> Result<Revision, I> {
         if self.busy() {
-            return Err("IPC already processing a pose".into());
+            return Err(request);
         }
         let revision = Revision {
             scene: self.scene,
             step: self.next,
         };
-        let queued = Instant::now();
-        let target_growth = support.capacity() != old_capacity;
         self.command
-            .try_send(Request {
-                revision,
-                support,
-                spare,
-                submitted,
-                queued,
-                target_growth,
-                support_ms: queued.duration_since(submitted).as_secs_f64() * 1000.0,
-            })
-            .map_err(|e| e.to_string())?;
+            .try_send((revision, request))
+            .map_err(|failure| match failure {
+                mpsc::TrySendError::Full((_, request))
+                | mpsc::TrySendError::Disconnected((_, request)) => request,
+            })?;
         self.pending = Some(revision);
         self.next += 1;
         Ok(revision)
     }
 
-    pub fn poll(&mut self) -> Option<Reply> {
+    pub fn poll(&mut self) -> Option<Reply<O>> {
         let pending = self.pending?;
         let reply = match self.result.try_recv() {
-            Ok(Ok(frame)) if frame.revision == pending => Ok(frame),
-            Ok(Ok(_)) => Err("Stale physics snapshot".into()),
-            Ok(Err(err)) => Err(err),
+            Ok((revision, reply)) if revision == pending => reply,
+            Ok(_) => Err("Stale physics snapshot".into()),
             Err(TryRecvError::Empty) => return None,
             Err(TryRecvError::Disconnected) => Err("Physics owner stopped".into()),
         };
@@ -191,7 +237,7 @@ impl Core {
     }
 }
 
-impl Drop for Core {
+impl<I, O> Drop for Owner<I, O> {
     fn drop(&mut self) {
         // The UI never joins a possibly stalled foreign call.
         self.cancel.store(true, Ordering::Release);
@@ -207,7 +253,7 @@ mod tests {
         let (command, inbox) = mpsc::sync_channel(1);
         let (outbox, result) = mpsc::sync_channel(1);
         let cancel = Arc::new(AtomicBool::new(false));
-        let mut core = Core {
+        let mut core = Owner {
             scene: 11,
             next: 0,
             pending: None,
@@ -215,27 +261,22 @@ mod tests {
             result,
             cancel: cancel.clone(),
         };
-        let stamp = Instant::now();
-        let revision = core.submit(vec![Vec3::X], Vec::new(), stamp, 0).unwrap();
-        assert!(core.submit(vec![Vec3::Y], Vec::new(), stamp, 0).is_err());
-        let request = inbox.try_recv().unwrap();
-        assert_eq!(request.support, [Vec3::X]);
+        let revision = core.submit(vec![Vec3::X]).unwrap();
+        assert!(core.submit(vec![Vec3::Y]).is_err());
+        let (_, request) = inbox.try_recv().unwrap();
+        assert_eq!(request, [Vec3::X]);
         outbox
-            .send(Ok(Frame {
-                revision: Revision {
+            .send((
+                Revision {
                     scene: 10,
                     ..revision
                 },
-                target: request.support,
-                positions: vec![Vec3::X],
-                status: String::new(),
-                metrics: Value::Null,
-                submitted: stamp,
-            }))
+                Ok(request),
+            ))
             .unwrap();
         assert!(matches!(core.poll(), Some(Err(ref e)) if e == "Stale physics snapshot"));
         assert!(!core.busy());
-        core.submit(vec![Vec3::Y], Vec::new(), stamp, 0).unwrap();
+        core.submit(vec![Vec3::Y]).unwrap();
         drop(outbox);
         assert!(matches!(core.poll(), Some(Err(ref e)) if e == "Physics owner stopped"));
         drop(core);

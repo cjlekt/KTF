@@ -669,13 +669,11 @@ impl BodyContact {
         quality
     }
 
-    fn ipc_input(&self, surface: &Surface) -> serde_json::Value {
-        use crate::ipc_contact::xyz;
-        serde_json::json!({
-            "rest": xyz(&surface.rest), "start": xyz(&surface.rest),
-            "links": self.contact_edges, "mobility": self.contact_mobility,
-            "chest": self.chest_faces, "limb": self.triangles,
-        })
+    fn ipc_geometry<'a>(&'a self, surface: &'a Surface) -> crate::ipc_contact::ContactGeometry<'a> {
+        crate::ipc_contact::ContactGeometry {
+            rest: &surface.rest, links: &self.contact_edges, mobility: &self.contact_mobility,
+            chest: &self.chest_faces, limb: &self.triangles,
+        }
     }
 
     fn advance_ipc(&self, surface: &Surface, points: &mut [Vec3]) {
@@ -685,8 +683,7 @@ impl BodyContact {
         let mut state = self.ipc.borrow_mut();
         let result = (|| {
             if state.is_none() {
-                let init = self.ipc_input(surface);
-                *state = Some(crate::ipc_contact::Worker::start(init, &surface.rest)?);
+                *state = Some(crate::ipc_contact::Worker::start(self.ipc_geometry(surface))?);
             }
             state.as_mut().expect("initialized IPC").advance(points)
         })();
@@ -1336,7 +1333,14 @@ impl Model {
 
     fn refresh_published_mesh(&mut self) {
         let positions = std::mem::take(&mut self.leg_contact.published);
-        if !positions.is_empty() { self.update_pose_mesh(&positions, false); }
+        if !positions.is_empty() {
+            self.update_pose_mesh(&positions, false);
+        } else {
+            // The legacy route uses the accepted IPC checkpoint when present. A display
+            // change may read geometry but must never issue another solver request.
+            let current = self.posed_body();
+            self.update_pose_mesh(&current, false);
+        }
         self.leg_contact.published = positions;
     }
 }
@@ -1345,6 +1349,7 @@ pub struct Viewer {
     core: Option<crate::core::Core>,
     core_dirty: bool,
     core_reset_pending: bool,
+    touch_owner: Option<crate::core::Owner<(Contact, f32), Contact>>,
     spare_positions: Vec<Vec3>,
     spare_target: Vec<Vec3>,
     audit_drives_core: bool,
@@ -1378,6 +1383,7 @@ impl Viewer {
             core: None,
             core_dirty: false,
             core_reset_pending: false,
+            touch_owner: None,
             spare_positions: Vec::new(),
             spare_target: Vec::new(),
             audit_drives_core: false,
@@ -1403,6 +1409,7 @@ impl Viewer {
         self.core = None;
         self.core_dirty = false;
         self.core_reset_pending = false;
+        self.touch_owner = None;
         self.spare_positions = Vec::new();
         self.spare_target = Vec::new();
         let Some(model) = self.model.as_mut() else { return; };
@@ -1413,8 +1420,7 @@ impl Viewer {
         }
         model.leg_contact.published.clear();
         model.leg_contact.ipc_status.replace("IPC · ожидание первой позы".into());
-        match crate::core::Core::start(model.leg_contact.ipc_input(&model.surface),
-            model.surface.rest.clone(), ctx.clone()) {
+        match crate::core::Core::start(model.leg_contact.ipc_geometry(&model.surface).into_owned(), ctx.clone()) {
             Ok(core) => { self.core = Some(core); self.core_dirty = true; }
             Err(error) => { self.error = error; }
         }
@@ -1672,7 +1678,14 @@ impl eframe::App for Viewer {
                     });
                     ui.selectable_value(&mut self.tool, TouchTool::Driver, "Driver-кисть");
                     if self.tool == TouchTool::Driver {
-                        changed |= model.paint.panel(ui);
+                        if model.paint.panel(ui) {
+                            if model.paint.relief {
+                                model.refresh_published_mesh();
+                                refresh_colors = true;
+                            } else {
+                                changed = true;
+                            }
+                        }
                     }
                     if matches!(self.tool, TouchTool::Pinch | TouchTool::Press) {
                         ui.label("ЛКМ — воздействие, ПКМ — поворот");
@@ -1689,10 +1702,8 @@ impl eframe::App for Viewer {
                             .changed()
                         {
                             model.set_skin(enabled);
-                            if self.core.is_some() {
-                                model.refresh_published_mesh();
-                                refresh_colors = true;
-                            } else { changed = true; }
+                            model.refresh_published_mesh();
+                            refresh_colors = true;
                         }
                         if model.breasts.iter().any(Option::is_some) {
                             changed |= ui.add_enabled(!experimental_ipc,
@@ -1809,6 +1820,14 @@ impl eframe::App for Viewer {
             let Some(model) = &mut self.model else {
                 return;
             };
+            let touch_result = self.touch_owner.as_mut().and_then(|owner| owner.poll());
+            let touch_ready = matches!(touch_result, Some(Ok(_)));
+            match touch_result {
+                Some(Ok(contact)) => { model.contact = Some(contact); }
+                Some(Err(error)) => { self.error = error; self.touch_owner = None; }
+                None => {}
+            }
+            let touch_busy = self.touch_owner.as_ref().is_some_and(|owner| owner.busy());
             let (rect, response) = ui.allocate_exact_size(ui.available_size(), egui::Sense::drag());
             if rect.width() < 1.0 || rect.height() < 1.0 {
                 return;
@@ -1831,7 +1850,7 @@ impl eframe::App for Viewer {
                 if self.core.is_some() { self.core_dirty = true; changed = false; }
                 else { model.pose(); }
             }
-            let settled = self.core.as_ref().is_none_or(|core| {
+            let settled = !touch_busy && self.core.as_ref().is_none_or(|core| {
                 !core.busy() && !self.core_dirty && !self.core_reset_pending
                     && !model.leg_contact.published.is_empty()
             });
@@ -1861,8 +1880,7 @@ impl eframe::App for Viewer {
                 if model.paint.stroke.is_some() {
                     if escape || !held {
                         if self.core.is_some() {
-                            model.record_paint(!escape);
-                            if !escape && !model.paint.relief { self.core_dirty = true; }
+                            if model.record_paint(!escape) && !model.paint.relief { self.core_dirty = true; }
                             else { model.refresh_published_mesh(); }
                         } else { model.finish_paint(!escape); }
                         changed = true;
@@ -1951,8 +1969,7 @@ impl eframe::App for Viewer {
                         }
                     }
                 }
-                if c.active {
-                    c.advance(ctx.input(|i| i.stable_dt));
+                if touch_ready {
                     model.mesh.update(
                         &model.surface,
                         c.sim.deformation_output().positions,
@@ -1982,8 +1999,24 @@ impl eframe::App for Viewer {
                         layer.normals.restrict_animated_folds(&zones);
                     }
                     changed = true;
-                    if c.active {
-                        ctx.request_repaint();
+                }
+            }
+            if settled && model.contact.as_ref().is_some_and(|c| c.active) {
+                if self.touch_owner.is_none() {
+                    match crate::core::Owner::start("ktf-touch-core", ctx.clone(),
+                        |_, (mut contact, dt): (Contact, f32), _| {
+                            contact.advance(dt);
+                            Ok(contact)
+                        }) {
+                        Ok(owner) => { self.touch_owner = Some(owner); }
+                        Err(error) => { self.error = error; }
+                    }
+                }
+                if let Some(owner) = &mut self.touch_owner {
+                    if let Some(contact) = model.contact.take() {
+                        if let Err((contact, _)) = owner.submit((contact, ctx.input(|i| i.stable_dt))) {
+                            model.contact = Some(contact);
+                        }
                     }
                 }
             }
@@ -2013,7 +2046,6 @@ impl eframe::App for Viewer {
             render::draw(
                 ui.painter(),
                 rect,
-                None,
                 self.camera.view_projection(rect.aspect_ratio()),
                 self.camera.position(),
                 render::Display {
@@ -2043,6 +2075,7 @@ impl eframe::App for Viewer {
         });
         if !self.audit_drives_core && (self.core_dirty || self.core_reset_pending)
             && self.core.as_ref().is_some_and(|core| !core.busy())
+            && self.touch_owner.as_ref().is_none_or(|owner| !owner.busy())
             && self.model.as_ref().is_some_and(|model| model.paint.stroke.is_none())
         {
             if let Err(error) = self.submit_pose() {
@@ -2318,73 +2351,88 @@ mod tests {
     }
     #[test]
     fn driver_brush_respects_pressure_pose_and_relief_layer() {
-        let (rig, surface) = ImportedRig::motion_sample().unwrap();
-        let joint = rig.retarget().joints[JointRole::LeftShin as usize].unwrap();
-        let mask = vec![0.; surface.rest.len()];
-        let mut m = Model {
-            mesh: BodyMesh::new(&surface, &mask),
-            offsets: vec![Vec3::ZERO; rig.node_count()],
-            joint: Some(joint),
-            paint: Default::default(),
-            adaptive: false,
-            bindings: rig.tissue_bindings(rig.breast_joints()),
-            breasts: rig.breast_joints(),
-            gravity: ChestGravity::new(&rig, &surface),
-            leg_contact: BodyContact::new(&rig, &surface),
-            arms: arm_joints(&rig),
-            contact: None,
-            skin: None,
-            mask,
-            surface,
-            rig,
+        let fixture = || {
+            let (rig, surface) = ImportedRig::motion_sample().unwrap();
+            let joint = rig.retarget().joints[JointRole::LeftShin as usize].unwrap();
+            let mask = vec![0.; surface.rest.len()];
+            let mut m = Model {
+                mesh: BodyMesh::new(&surface, &mask),
+                offsets: vec![Vec3::ZERO; rig.node_count()],
+                joint: Some(joint),
+                paint: Default::default(),
+                adaptive: false,
+                bindings: rig.tissue_bindings(rig.breast_joints()),
+                breasts: rig.breast_joints(),
+                gravity: ChestGravity::new(&rig, &surface),
+                leg_contact: BodyContact::new(&rig, &surface),
+                arms: arm_joints(&rig),
+                contact: None,
+                skin: None,
+                mask,
+                surface,
+                rig,
+            };
+            for (i, s) in m.paint.layers.iter_mut().enumerate() {
+                s.bind(&m.surface, i as u64, m.rig.joint_ids.len());
+                s.brush = Brush::Inflate;
+                s.radius = 0.45;
+                s.strength = 1.;
+            }
+            m.pose();
+            m
         };
-        for (i, s) in m.paint.layers.iter_mut().enumerate() {
-            s.bind(&m.surface, i as u64, m.rig.joint_ids.len());
-            s.brush = Brush::Inflate;
-            s.radius = 0.45;
-            s.strength = 1.;
-        }
-        let neutral = m.posed_body();
-        m.offsets[joint].x = 80.;
-        let base = m.posed_body();
-        let front = base.iter().max_by(|a, b| a.z.total_cmp(&b.z)).unwrap();
-        let eye = *front + Vec3::Z * 2.;
-        let ray = -Vec3::Z;
-        let stroke = |m: &mut Model, f| {
-            m.start_paint(eye, ray);
+        let advance_to_bend = |m: &mut Model| {
+            m.offsets[m.joint.unwrap()].x = 80.0;
+            m.pose();
+        };
+        let stroke = |m: &mut Model, eye, f| {
+            m.start_paint(eye, -Vec3::Z);
             assert!(m.paint.stroke.is_some());
-            m.preview_paint(eye, ray, f, 0.04);
+            m.preview_paint(eye, -Vec3::Z, f, 0.04);
             m.finish_paint(true);
         };
-        stroke(&mut m, 0.0);
-        assert!(m.paint.layers[0].drivers.is_empty());
-        stroke(&mut m, 0.25);
-        let peak = |p: &[Vec3]| {
-            p.iter()
-                .zip(&base)
-                .map(|(a, b)| a.distance(*b))
-                .fold(0., f32::max)
-        };
-        let low = peak(&m.posed_body());
-        assert!(low > 0.0001);
-        assert!(m.paint.layers[0].undo());
-        stroke(&mut m, 1.);
-        assert!(peak(&m.posed_body()) > low * 2.);
-        m.offsets[joint] = Vec3::ZERO;
-        assert!(neutral == m.posed_body());
-        m.offsets[joint].x = 80.;
-        m.paint.layers[0].undo();
-        m.pose();
-        let normals: Vec<_> = m.mesh.vertices.iter().map(|v| v.normal).collect();
-        m.paint.relief = true;
-        stroke(&mut m, 1.);
-        assert!(base == m.posed_body());
-        assert!(m
-            .mesh
-            .vertices
-            .iter()
-            .zip(normals)
-            .any(|(v, n)| v.normal != n));
+
+        // KTF-TEST Compare all pressures after the same number of solver steps.
+        // IPC carries velocities, so undo followed by a new stroke is a different trial.
+        let mut control = fixture();
+        let neutral = control.posed_body();
+        advance_to_bend(&mut control);
+        let bent = control.posed_body();
+        let front = bent.iter().max_by(|a, b| a.z.total_cmp(&b.z)).unwrap();
+        let eye = *front + Vec3::Z * 2.;
+        stroke(&mut control, eye, 0.0);
+        assert!(control.paint.layers[0].drivers.is_empty());
+        assert_eq!(control.posed_body(), bent);
+        control.pose();
+        let base = control.posed_body();
+        let peak = |p: &[Vec3]| p.iter().zip(&base)
+            .map(|(a, b)| a.distance(*b)).fold(0., f32::max);
+        let mut low = fixture();
+        advance_to_bend(&mut low);
+        stroke(&mut low, eye, 0.25);
+        let low = peak(&low.posed_body());
+        assert!(low > 0.0001, "low-force response {low}");
+        let mut high = fixture();
+        advance_to_bend(&mut high);
+        stroke(&mut high, eye, 1.);
+        let high_peak = peak(&high.posed_body());
+        assert!(high_peak > low * 2., "high-force response {high_peak}, low {low}");
+
+        let joint = high.joint.unwrap();
+        high.offsets[joint] = Vec3::ZERO;
+        // Neutral pose is a new replay from the same checkpoint as the control.
+        high.leg_contact.ipc.replace(None);
+        high.pose();
+        assert_eq!(neutral, high.posed_body());
+        assert!(high.paint.layers[0].undo());
+        assert!(high.paint.layers[0].redo());
+        assert!(high.paint.layers[0].undo());
+
+        let normals: Vec<_> = control.mesh.vertices.iter().map(|v| v.normal).collect();
+        control.paint.relief = true;
+        stroke(&mut control, eye, 1.);
+        assert_eq!(base, control.posed_body());
+        assert!(control.mesh.vertices.iter().zip(normals).any(|(v, n)| v.normal != n));
     }
     #[test]
     #[ignore = "requires KTF_CONTACT_MODEL"]
@@ -2692,7 +2740,7 @@ mod tests {
         model.pose();
         let reference: Vec<_> = model.mesh.vertices.iter().map(|v| v.position).collect();
         model.set_skin(true);
-        model.pose();
+        model.refresh_published_mesh();
         for _ in 0..30 {
             model.advance_skin(1.0 / 60.0);
         }
@@ -2711,7 +2759,7 @@ mod tests {
             .map(|v| v.position)
             .eq(reference.iter().copied()));
         model.set_skin(false);
-        model.pose();
+        model.refresh_published_mesh();
         assert!(model.mesh.vertices.iter().map(|v| v.position).eq(reference));
     }
 }

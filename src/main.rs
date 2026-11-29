@@ -20,6 +20,15 @@ mod video_study;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut args = std::env::args_os().skip(1).peekable();
+    if args.next_if(|arg| arg == "--editor-audit").is_some() {
+        let usage = "Usage: ktf --editor-audit MODEL OUTPUT_DIRECTORY";
+        let model = args.next().ok_or(usage)?;
+        let output = args.next().ok_or(usage)?;
+        if args.next().is_some() {
+            return Err(usage.into());
+        }
+        return app::audit::run(model.into(), output.into());
+    }
     if args.next_if(|arg| arg == "--ipc-audit").is_some() {
         let usage = "Usage: ktf --ipc-audit MODEL OUTPUT_DIRECTORY";
         let model = args.next().ok_or(usage)?;
@@ -58,6 +67,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../женские тела/жт скелет KTF.glb");
     let mut initial_model = args.peek().is_none().then(|| default_model.clone());
     let mut initial_study = None;
+    let mut editor = false;
     if args.next_if(|arg| arg == "--prepare-video-study").is_some() {
         let usage = "Usage: ktf --prepare-video-study VIDEO FIRST_FRAME LAST_FRAME";
         let source = args.next().ok_or(usage)?;
@@ -77,6 +87,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Ok(());
     }
     while let Some(command) = args.next() {
+        if command == "--editor" {
+            editor = true;
+            continue;
+        }
         if command == "--rigged-demo" {
             initial_model = Some(default_model.clone());
             continue;
@@ -112,7 +126,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         "KTF — Kinetic Tissue Framework",
         options,
         Box::new(move |cc| {
-            if initial_study.is_none() {
+            if initial_study.is_none() && !editor {
                 let viewer =
                     model_view::Viewer::new(cc, initial_model.as_deref().unwrap_or(&default_model));
                 return Ok(Box::new(viewer) as Box<dyn eframe::App>);

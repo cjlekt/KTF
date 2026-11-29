@@ -78,6 +78,7 @@ pub struct Simulation {
     pub positions: Vec<Vec3>,
     pub material: Material,
     pub mask: Vec<f32>,
+    pub(crate) mask_revision: u32,
     pub mobility_offset: f32,
     pub fiber_tension: f32,
     velocities: Vec<Vec3>,
@@ -242,6 +243,7 @@ impl Simulation {
             surface,
             positions,
             material: Material::default(),
+            mask_revision: 0,
             mask,
             mobility_offset: 0.0,
             fiber_tension: 0.35,
@@ -267,6 +269,7 @@ impl Simulation {
         let mut next = Self::with_anatomy(surface, self.fitted_anatomy);
         next.material = std::mem::take(&mut self.material);
         next.mask.clone_from(&self.mask);
+        next.mask_revision = self.mask_revision;
         next.fiber_tension = self.fiber_tension;
         next.set_mobility_offset(self.mobility_offset);
         *self = next;
@@ -507,17 +510,27 @@ impl Simulation {
     }
 
     pub fn fill_mask(&mut self, weight: f32) {
+        if self.mask.iter().all(|&current| current == weight) {
+            return;
+        }
         self.mask.fill(weight);
+        self.mask_revision = self.mask_revision.wrapping_add(1);
         self.set_mobility_offset(self.mobility_offset);
     }
 
     pub fn paint(&mut self, hit: &Hit, radius: f32, erase: bool) {
+        let mut changed = false;
         for (i, weight) in self.region(hit, radius, true) {
-            self.mask[i] = if erase {
+            let next = if erase {
                 self.mask[i].min(1.0 - weight)
             } else {
                 self.mask[i].max(weight)
             };
+            if self.mask[i] == next {
+                continue;
+            }
+            self.mask[i] = next;
+            changed = true;
             if let Some(skin) = &mut self.skin {
                 update_mobility(
                     skin,
@@ -532,6 +545,7 @@ impl Simulation {
                 );
             }
         }
+        self.mask_revision = self.mask_revision.wrapping_add(u32::from(changed));
     }
 
     pub fn step(&mut self, grab: Option<&Grab>) {
