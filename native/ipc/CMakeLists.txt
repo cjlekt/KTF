@@ -31,3 +31,7 @@ target_link_libraries(ktf_ipc PRIVATE ipc::toolkit TBB::tbb)
 if(WIN32)
     target_link_libraries(ktf_ipc PRIVATE Psapi)
 endif()
+
+add_executable(ktf_ipc_adaptive_test EXCLUDE_FROM_ALL adaptive_broad_test.cpp)
+target_compile_definitions(ktf_ipc_adaptive_test PRIVATE EIGEN_DONT_PARALLELIZE NOMINMAX)
+target_link_libraries(ktf_ipc_adaptive_test PRIVATE ipc::toolkit TBB::tbb)

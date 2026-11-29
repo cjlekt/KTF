@@ -1,7 +1,7 @@
 #include "bridge.h"
 #include "profile.hpp"
 
-#include <ipc/broad_phase/lbvh.hpp>
+#include "adaptive_broad.hpp"
 #include <ipc/candidates/candidates.hpp>
 #include <ipc/ipc.hpp>
 #include <ipc/potentials/barrier_potential.hpp>
@@ -148,6 +148,7 @@ struct ktf_ipc_session {
     tbb::task_arena arena;
     Activity activity;
     ipc::LBVH broad;
+    ktf::AdaptiveBroad static_broad, swept_broad;
     ipc::CollisionMesh mesh;
     ipc::BarrierPotential barrier{activation_distance, 3500.0};
     ipc::FrictionPotential friction{0.001};
@@ -324,14 +325,16 @@ struct ktf_ipc_session {
     void build_contacts(ipc::NormalCollisions& normal, const MatrixXd& vertices, ktf::Profile& profile)
     {
         ipc::Candidates candidates;
-        profile.time(ktf::broad, [&] { candidates.build(mesh, vertices, 0.5 * activation_distance, &broad); });
+        static_broad.enable_refit = (profile.flags & KTF_IPC_REFIT) != 0;
+        ipc::LBVH* tree = static_broad.enable_refit ? &static_broad : &broad;
+        profile.time(ktf::broad, [&] { candidates.build(mesh, vertices, 0.5 * activation_distance, tree); });
         profile.time(ktf::narrow, [&] { normal.build(candidates, mesh, vertices, activation_distance, 0.); });
     }
 
     double ccd_step(ktf::Profile& profile)
     {
-        // KTF-INVARIANT: this is the CPU/LBVH path of IPC Toolkit 1.6.1, split
-        // at its two public calls for profiling. Do not filter, sort, or cache pairs.
+        // KTF-INVARIANT: IPC Toolkit owns the CCD test and accepted step size.
+        // The optional broad phase only rejects provably separated swept pairs.
         ipc::Candidates candidates;
         auto* data = profile.data;
         auto* batch = data ? &data->batches[data->ccd_batches] : nullptr;
@@ -340,35 +343,71 @@ struct ktf_ipc_session {
             data->peak_rss_before_broad = std::max(data->peak_rss_before_broad, batch->rss_before);
         }
         auto started = Clock::now();
+        swept_broad.enable_temporal = (profile.flags & KTF_IPC_TEMPORAL) != 0;
+        swept_broad.enable_refit = (profile.flags & KTF_IPC_SWEPT_REFIT) != 0;
+        const bool triangle_shell = mesh.dim() == 3 && mesh.num_codim_vertices() == 0 && mesh.planes.empty();
+        const bool packing = (profile.flags & KTF_IPC_PACKED_CCD) && triangle_shell;
+        const bool streaming = !packing && (profile.flags & KTF_IPC_STREAM_CCD) && triangle_shell;
+        ipc::LBVH* tree = (packing || streaming || swept_broad.enable_temporal || swept_broad.enable_refit)
+            ? &swept_broad : &broad;
+        struct Release {
+            ktf::AdaptiveBroad* tree;
+            ~Release() { if (tree) tree->release_packed(); }
+        } release{packing ? &swept_broad : nullptr};
+        ktf::AdaptiveBroad::PackedStats packed;
         profile.time(ktf::broad, [&] {
-            candidates.build(mesh, current.local, trial_local, 0., &broad);
+            if (packing || streaming) {
+                tree->can_vertices_collide = mesh.can_collide;
+                tree->build(current.local, trial_local, mesh.edges(), mesh.faces(), 0.);
+                if (packing) {
+                    packed = swept_broad.collect_packed();
+                }
+            } else {
+                candidates.build(mesh, current.local, trial_local, 0., tree);
+            }
         });
         if (data) {
             batch->broad_ms = elapsed(started);
             const auto bytes = [](const auto& entries) { return entries.capacity() * sizeof(entries[0]); };
-            const uint64_t capacity = bytes(candidates.vv_candidates) + bytes(candidates.ev_candidates)
+            const uint64_t capacity = packed.bytes + bytes(candidates.vv_candidates) + bytes(candidates.ev_candidates)
                 + bytes(candidates.ee_candidates) + bytes(candidates.fv_candidates) + bytes(candidates.pv_candidates);
             ++data->ccd_batches;
             // The Toolkit dispatches one stencil per candidate. Internal Tight Inclusion
             // subdivisions and allocator activity are not reported by its public API.
-            data->ccd_stencils += candidates.size();
-            data->peak_ccd_candidates = std::max<uint64_t>(data->peak_ccd_candidates, candidates.size());
+            const uint64_t total = candidates.size() + packed.ee + packed.vf;
+            data->ccd_stencils += total;
+            data->peak_ccd_candidates = std::max(data->peak_ccd_candidates, total);
             data->peak_candidate_bytes = std::max(data->peak_candidate_bytes, capacity);
-            data->ccd_output_allocations += !candidates.vv_candidates.empty() + !candidates.ev_candidates.empty()
+            data->ccd_output_allocations += packed.growths + !candidates.vv_candidates.empty() + !candidates.ev_candidates.empty()
                 + !candidates.ee_candidates.empty() + !candidates.fv_candidates.empty() + !candidates.pv_candidates.empty();
-            batch->candidates = candidates.size();
-            batch->edge_edge = candidates.ee_candidates.size();
-            batch->face_vertex = candidates.fv_candidates.size();
+            batch->candidates = total;
+            batch->edge_edge = candidates.ee_candidates.size() + packed.ee;
+            batch->face_vertex = candidates.fv_candidates.size() + packed.vf;
             batch->candidate_bytes = capacity;
             batch->rss_after_broad = ktf::peak_rss();
             data->peak_rss_after_broad = std::max(data->peak_rss_after_broad, batch->rss_after_broad);
         }
         profile.check();
         started = Clock::now();
+        ktf::AdaptiveBroad::SweepResult streamed{};
         const double alpha = profile.time(ktf::ccd, [&] {
+            if (packing) {
+                return swept_broad.packed_ccd(mesh, current.local, trial_local);
+            }
+            if (streaming) {
+                streamed = swept_broad.streamed_ccd(mesh, current.local, trial_local);
+                return streamed.alpha;
+            }
             return candidates.compute_collision_free_stepsize(mesh, current.local, trial_local, 0.);
         });
         if (data) {
+            if (streaming) {
+                batch->edge_edge = streamed.ee;
+                batch->face_vertex = streamed.vf;
+                batch->candidates = streamed.ee + streamed.vf;
+                data->ccd_stencils += batch->candidates;
+                data->peak_ccd_candidates = std::max(data->peak_ccd_candidates, batch->candidates);
+            }
             batch->narrow_ms = elapsed(started);
             batch->alpha = alpha;
             batch->rss_after_narrow = ktf::peak_rss();
@@ -725,6 +764,10 @@ int32_t guarded(char* error, size_t size, F&& f) noexcept
 } // namespace
 
 uint32_t ktf_ipc_version(void) { return KTF_IPC_ABI_VERSION; }
+uint32_t ktf_ipc_stage_g(void)
+{
+    return KTF_IPC_REFIT | KTF_IPC_TEMPORAL | KTF_IPC_STREAM_CCD | KTF_IPC_PACKED_CCD | KTF_IPC_SWEPT_REFIT;
+}
 
 int32_t ktf_ipc_create(const ktf_ipc_geometry* geometry, ktf_ipc_session** out, char* error, size_t size)
 {

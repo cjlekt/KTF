@@ -55,6 +55,12 @@ KTF_IPC_API int32_t ktf_ipc_advance(ktf_ipc_session*, const float*, float*, size
 #define KTF_IPC_PROFILE_PHASES 12
 #define KTF_IPC_BASELINE_SPARSE 1u
 #define KTF_IPC_PARALLEL_PCG 2u
+#define KTF_IPC_REFIT 4u
+#define KTF_IPC_TEMPORAL 8u
+#define KTF_IPC_STREAM_CCD 16u
+#define KTF_IPC_PACKED_CCD 32u
+#define KTF_IPC_SWEPT_REFIT 64u
+KTF_IPC_API uint32_t ktf_ipc_stage_g(void);
 typedef int32_t (*ktf_ipc_cancel)(void*);
 typedef struct ktf_ipc_ccd_batch {
     uint64_t candidates, edge_edge, face_vertex, candidate_bytes;

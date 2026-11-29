@@ -265,7 +265,28 @@ impl Native {
         };
         let profiling = std::env::var_os("KTF_IPC_PROFILE").is_some();
         let flags = u32::from(std::env::var_os("KTF_IPC_SPARSE_BASELINE").is_some())
-            | (u32::from(std::env::var_os("KTF_IPC_PARALLEL_PCG").is_some()) << 1);
+            | (u32::from(std::env::var_os("KTF_IPC_PARALLEL_PCG").is_some()) << 1)
+            | (u32::from(std::env::var_os("KTF_IPC_REFIT").is_some()) << 2)
+            | (u32::from(std::env::var_os("KTF_IPC_TEMPORAL").is_some()) << 3)
+            | (u32::from(std::env::var_os("KTF_IPC_STREAM_CCD").is_some()) << 4)
+            | (u32::from(std::env::var_os("KTF_IPC_PACKED_CCD").is_some()) << 5)
+            | (u32::from(std::env::var_os("KTF_IPC_SWEPT_REFIT").is_some()) << 6);
+        if flags & 48 == 48 {
+            return Err("Choose one CCD candidate-storage mode".into());
+        }
+        let adaptive_flags = flags & !3;
+        if adaptive_flags != 0 {
+            let supported = unsafe {
+                library
+                    .get::<unsafe extern "C" fn() -> u32>(b"ktf_ipc_stage_g\0")
+                    .map_or(0, |extensions| extensions())
+            };
+            if supported & adaptive_flags != adaptive_flags {
+                return Err(
+                    "The selected adaptive search requires a Stage G native library".into(),
+                );
+            }
+        }
         if (profiling || flags != 0) && advance_profiled.is_none() {
             return Err("IPC profiling or the sparse control requires a Stage F library".into());
         }
@@ -420,6 +441,11 @@ impl PoseBackend for Native {
             metrics["stage_f"] = detail.metrics();
             metrics["stage_f"]["sparse_baseline"] = json!(self.flags & 1 != 0);
             metrics["stage_f"]["parallel_pcg"] = json!(self.flags & 2 != 0);
+            metrics["stage_g"]["refit"] = json!(self.flags & 4 != 0);
+            metrics["stage_g"]["temporal"] = json!(self.flags & 8 != 0);
+            metrics["stage_g"]["stream_ccd"] = json!(self.flags & 16 != 0);
+            metrics["stage_g"]["packed_ccd"] = json!(self.flags & 32 != 0);
+            metrics["stage_g"]["swept_refit"] = json!(self.flags & 64 != 0);
         }
         Ok((output, status, metrics))
     }

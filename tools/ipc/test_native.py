@@ -220,6 +220,56 @@ class NativeParity(unittest.TestCase):
                                 candidate.error, len(candidate.error)))
         np.testing.assert_array_equal(actual, expected)
 
+    def test_adaptive_search_preserves_contact_history(self):
+        data = scene()
+        control = self.backend(data)
+        extensions = getattr(control.dll, "ktf_ipc_stage_g", None)
+        if extensions is None:
+            self.skipTest("requires the Stage G ABI extension")
+        extensions.restype = c.c_uint32
+        extensions.argtypes = []
+        supported = extensions()
+        self.assertEqual(supported & 28, 28)
+        flags = tuple(bit for bit in (4, 8, 16, 32, 64) if supported & bit)
+        if supported & 96 == 96:
+            flags += (32 | 64,)
+        experiments = [self.backend(data) for _ in flags]
+        mesh = Tissue(data).mesh
+        advance = control.dll.ktf_ipc_advance_profiled
+        callback_type = c.CFUNCTYPE(c.c_int32, c.c_void_p)
+        advance.argtypes = [c.c_void_p, F32, F32, c.c_size_t, c.POINTER(Stats), c.c_void_p,
+                            c.c_uint32, callback_type, c.c_void_p, c.c_char_p, c.c_size_t]
+
+        @callback_type
+        def allow(_):
+            return 0
+
+        @callback_type
+        def cancel_at_ccd(_):
+            nonlocal count
+            count += 1
+            return int(count == 5)
+
+        for frame, depth in enumerate((0., -.006, -.032, -.032, -.031, -.007, 0.)):
+            target = np.asarray(data["rest"], dtype=np.float32)
+            target[3:] += [0.015 * frame, 0.002, depth]
+            reference, _ = control.step(target)
+            for bit, trial in zip(flags, experiments):
+                with self.subTest(mode=bit, frame=frame):
+                    def invoke(cb):
+                        return advance(trial.handle, target.ctypes.data_as(F32),
+                                       trial.output.ctypes.data_as(F32), len(target),
+                                       c.byref(Stats()), None, bit, cb, None,
+                                       trial.error, len(trial.error))
+                    if frame == 2:
+                        unchanged = trial.output.copy()
+                        count = 0
+                        self.assertEqual(invoke(cancel_at_ccd), 2)
+                        np.testing.assert_array_equal(trial.output, unchanged)
+                    trial.check(invoke(allow))
+                    np.testing.assert_allclose(trial.output, reference, rtol=3e-6, atol=3e-7)
+                    self.assertFalse(ipc.has_intersections(mesh, trial.output.astype(float)))
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
