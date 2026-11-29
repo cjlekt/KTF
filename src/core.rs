@@ -1,5 +1,4 @@
 //! Bounded ownership transfer for physical work. Rendering consumes completed revisions.
-use crate::ipc_contact::Worker;
 use glam::Vec3;
 use serde_json::Value;
 use std::{
@@ -24,16 +23,21 @@ pub(crate) fn budget() -> &'static Budget {
     static BUDGET: OnceLock<Budget> = OnceLock::new();
     BUDGET.get_or_init(|| {
         let available = std::thread::available_parallelism().map_or(1, usize::from);
+        let total = std::env::var("KTF_THREADS")
+            .ok()
+            .and_then(|n| n.parse::<usize>().ok())
+            .unwrap_or(available)
+            .clamp(1, available);
         let limit = |key, fallback| {
             std::env::var(key)
                 .ok()
                 .and_then(|n| n.parse::<usize>().ok())
                 .unwrap_or(fallback)
-                .clamp(1, available)
+                .clamp(1, total)
         };
         Budget {
             rust: limit("KTF_CORE_THREADS", 2),
-            native: limit("KTF_NATIVE_THREADS", available),
+            native: limit("KTF_NATIVE_THREADS", total),
             // Foreign solvers can call BLAS within a native task.
             blas: 1,
         }
@@ -105,10 +109,10 @@ impl Core {
             move |revision, request: Request, stop| {
                 let started = Instant::now();
                 if let Some(scene) = init.take() {
-                    backend = Some(Box::new(Worker::start_cancellable(
+                    backend = Some(crate::ipc_contact::start_backend(
                         scene.geometry(),
-                        stop.clone(),
-                    )?));
+                        Some(stop.clone()),
+                    )?);
                 }
                 let backend = backend.as_mut().ok_or("IPC worker unavailable")?;
                 let (position, status, mut metrics) =

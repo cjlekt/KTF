@@ -11,6 +11,7 @@ from scipy.sparse.linalg import cg
 
 if "__file__" in globals():
     from local_volume import LocalVolume
+    from memory_probe import memory_marks
 
 
 class Tissue:
@@ -92,6 +93,9 @@ class Tissue:
 
     def advance(self, target):
         started = perf_counter()
+        mark, memory = memory_marks()
+        if mark:
+            mark("start")
         support = np.asarray(target, dtype=float)
         if support.shape != self.positions.shape or not np.isfinite(support).all():
             raise ValueError("Invalid support")
@@ -138,10 +142,14 @@ class Tissue:
             residual = float(np.max(np.abs(gradient)))
             if residual < 1e-5:
                 break
+            if mark:
+                mark("before_hessian")
             contact_hessian = self.barrier.hessian(
                 normal, self.mesh, x[self.used], ipc.PSDProjectionMethod.CLAMP)
             if tangential is not None:
                 contact_hessian += self.friction.hessian(tangential, self.mesh, motion, ipc.PSDProjectionMethod.CLAMP)
+            if mark:
+                mark("toolkit_hessians")
             contact_hessian = contact_hessian.tocoo()
             hessian = self.hessian + coo_matrix(
                 (contact_hessian.data, (self.dofs[contact_hessian.row], self.dofs[contact_hessian.col])),
@@ -155,12 +163,16 @@ class Tissue:
             hessian += 120.0 * (jacobian.T @ jacobian)
             if volume_hessian is not None:
                 hessian += volume_hessian
+            if mark:
+                mark("assembled_matrix")
             profile["derivatives"] += perf_counter() - clock
             clock = perf_counter()
             diagonal = hessian.diagonal()
             direction, _ = cg(hessian, -gradient, rtol=0.02, maxiter=35,
                               M=diags(1.0 / diagonal))
             slope = gradient @ direction
+            if mark:
+                mark("after_cg")
             profile["linear_solve"] += perf_counter() - clock
             if not np.isfinite(slope) or slope >= 0.0:
                 break
@@ -189,6 +201,8 @@ class Tissue:
                 alpha *= 0.5
             else:
                 break
+            if mark:
+                mark("line_search")
             profile["line_search"] += perf_counter() - clock
             if alpha < 1e-10:
                 break
@@ -199,6 +213,8 @@ class Tissue:
         normal = ipc.NormalCollisions()
         normal.build(self.mesh, x[self.used], 0.012, broad_phase=self.broad)
         gap = float(np.sqrt(normal.compute_minimum_distance(self.mesh, x[self.used]))) if len(normal) else None
+        if mark:
+            mark("validation")
         self.previous, self.positions = last, x
         return {"positions": x.tolist(), "iterations": accepted, "contacts": len(normal), "gap": gap,
                 "tissue": self.experimental, "gradient_before_last_step": residual, "trials": trials,
@@ -209,6 +225,7 @@ class Tissue:
                 "volume_input": self.volume.measure(support, anchors) if self.volume is not None else None,
                 "volume_output": self.volume.measure(x, anchors) if self.volume is not None else None,
                 "target_rms": float(np.sqrt(np.mean(np.sum((x-support)**2, axis=1)))),
+                "memory_probe": memory,
                 "ms": (perf_counter() - started) * 1000}
 
 

@@ -12,6 +12,7 @@ struct Audit {
     output: PathBuf,
     log: fs::File,
     views: fs::File,
+    coordinates: Option<fs::File>,
     poses: Vec<(String, Vec3)>,
     pose_index: usize,
     warm_done: bool,
@@ -153,6 +154,12 @@ impl Audit {
                 )
             };
             let upload = render::upload(&self.viewer.renderer, &model.mesh.vertices, false);
+            if let Some(file) = &mut self.coordinates {
+                let state = model.leg_contact.ipc.borrow();
+                let positions = &state.as_ref().ok_or("IPC unavailable")?.last;
+                file.write_all(bytemuck::cast_slice(positions))
+                    .map_err(|e| e.to_string())?;
+            }
             self.write_pose(
                 &stage,
                 pose,
@@ -167,6 +174,10 @@ impl Audit {
         let elapsed_before_diagnostics = clock.elapsed();
         // Compute diagnostic values before moving the accepted and target buffers back to the viewer.
         let values = Self::pose_metrics(model, support, positions);
+        if let Some(file) = &mut self.coordinates {
+            file.write_all(bytemuck::cast_slice(positions))
+                .map_err(|e| e.to_string())?;
+        }
         let publishing = Instant::now();
         self.viewer.publish_pose(frame.unwrap());
         let ms = (elapsed_before_diagnostics + publishing.elapsed()).as_secs_f64() * 1000.0;
@@ -333,11 +344,16 @@ impl eframe::App for Audit {
 
 pub(crate) fn run(model: PathBuf, output: PathBuf) -> Result<(), Box<dyn std::error::Error>> {
     if !crate::ipc_contact::enabled() {
-        return Err("KTF_IPC_PYTHON missing".into());
+        return Err("Set KTF_IPC_NATIVE or KTF_IPC_PYTHON for the IPC audit".into());
     }
     fs::create_dir(&output)?;
     let log = fs::File::create(output.join("metrics.jsonl"))?;
     let views = fs::File::create(output.join("views.jsonl"))?;
+    let coordinates = if std::env::var_os("KTF_AUDIT_COORDS").is_some() {
+        Some(fs::File::create(output.join("positions.f32"))?)
+    } else {
+        None
+    };
     let error = std::sync::Arc::new(std::sync::Mutex::new(None));
     let shared_error = error.clone();
     let options = eframe::NativeOptions {
@@ -357,6 +373,7 @@ pub(crate) fn run(model: PathBuf, output: PathBuf) -> Result<(), Box<dyn std::er
                 output,
                 log,
                 views,
+                coordinates,
                 poses: poses(),
                 pose_index: 0,
                 warm_done: false,

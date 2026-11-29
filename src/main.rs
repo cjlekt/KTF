@@ -6,6 +6,7 @@ mod data;
 mod dynamic_normals;
 mod imported_rig;
 mod ipc_contact;
+mod ipc_native;
 mod microstructure;
 mod model_view;
 mod motion;

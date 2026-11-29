@@ -1,0 +1,30 @@
+cmake_minimum_required(VERSION 3.24)
+project(ktf_ipc LANGUAGES C CXX)
+
+set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_POSITION_INDEPENDENT_CODE ON)
+set(IPC_TOOLKIT_BUILD_TESTS OFF CACHE BOOL "")
+set(IPC_TOOLKIT_BUILD_PYTHON OFF CACHE BOOL "")
+set(IPC_TOOLKIT_WITH_CUDA OFF CACHE BOOL "")
+set(EIGEN_WITH_MKL OFF CACHE BOOL "")
+
+set(KTF_IPC_TOOLKIT_SOURCE "" CACHE PATH "Local checkout of IPC Toolkit v1.6.1")
+if(KTF_IPC_TOOLKIT_SOURCE)
+    find_package(Git REQUIRED)
+    execute_process(COMMAND "${GIT_EXECUTABLE}" -C "${KTF_IPC_TOOLKIT_SOURCE}" rev-parse HEAD
+        OUTPUT_VARIABLE ipc_revision OUTPUT_STRIP_TRAILING_WHITESPACE COMMAND_ERROR_IS_FATAL ANY)
+    if(NOT ipc_revision STREQUAL "19bcab7e1f5a0d2addfcd28513422ff248ea504e")
+        message(FATAL_ERROR "Expected IPC Toolkit v1.6.1 (19bcab7e1f5a0d2addfcd28513422ff248ea504e)")
+    endif()
+    add_subdirectory("${KTF_IPC_TOOLKIT_SOURCE}" ipc-toolkit)
+else()
+    include(FetchContent)
+    FetchContent_Declare(ipc_toolkit GIT_REPOSITORY https://github.com/ipc-sim/ipc-toolkit.git
+        GIT_TAG 19bcab7e1f5a0d2addfcd28513422ff248ea504e)
+    FetchContent_MakeAvailable(ipc_toolkit)
+endif()
+
+add_library(ktf_ipc SHARED bridge.cpp)
+target_compile_definitions(ktf_ipc PRIVATE KTF_IPC_BUILD EIGEN_DONT_PARALLELIZE NOMINMAX)
+target_link_libraries(ktf_ipc PRIVATE ipc::toolkit TBB::tbb)

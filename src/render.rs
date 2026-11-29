@@ -486,7 +486,9 @@ impl Resources {
         let growth = self.staging.capacity();
         self.staging.resize(vertices.len(), DynamicVertex::zeroed());
         let workers = std::sync::atomic::AtomicU64::new(0);
-        if let Some(pool) = (parallel && vertices.len() >= 8192).then(crate::core::pool).flatten() {
+        let reservation = (parallel && vertices.len() >= 8192)
+            .then(|| crate::ipc_native::COMPUTE.try_lock().ok()).flatten();
+        if let Some(pool) = reservation.as_ref().and_then(|_| crate::core::pool()) {
             use rayon::prelude::*;
             pool.install(|| {
                 self.staging.par_chunks_mut(4096).zip(vertices.par_chunks(4096)).for_each(|(out, input)| {

@@ -147,21 +147,57 @@ impl Serialize for PositionSlice<'_> {
 }
 
 pub(crate) fn enabled() -> bool {
-    std::env::var_os("KTF_IPC_PYTHON").is_some()
+    std::env::var_os("KTF_IPC_NATIVE").is_some() || std::env::var_os("KTF_IPC_PYTHON").is_some()
+}
+
+pub(crate) fn start_backend(
+    geometry: ContactGeometry<'_>,
+    cancel: Option<Arc<AtomicBool>>,
+) -> Result<Box<dyn PoseBackend>, String> {
+    if let Some(path) = std::env::var_os("KTF_IPC_NATIVE") {
+        Ok(Box::new(crate::ipc_native::Native::start(
+            std::path::Path::new(&path),
+            geometry,
+        )?))
+    } else {
+        Ok(Box::new(Worker::start_with(geometry, cancel)?))
+    }
+}
+
+/// Retains the accepted geometry for callers that use the existing inline solver API.
+pub(crate) struct SceneBackend {
+    backend: Box<dyn PoseBackend>,
+    spare: Vec<Vec3>,
+    pub last: Vec<Vec3>,
+    metrics: Value,
+}
+
+impl SceneBackend {
+    pub fn start(geometry: ContactGeometry<'_>) -> Result<Self, String> {
+        let last = geometry.rest.to_vec();
+        Ok(Self {
+            backend: start_backend(geometry, None)?,
+            spare: Vec::new(),
+            last,
+            metrics: Value::Null,
+        })
+    }
+
+    pub fn advance(&mut self, target: &[Vec3]) -> Result<String, String> {
+        let (positions, status, metrics) = self
+            .backend
+            .solve(target, std::mem::take(&mut self.spare))?;
+        self.spare = std::mem::replace(&mut self.last, positions);
+        self.metrics = metrics;
+        Ok(status)
+    }
+
+    pub fn audit_metrics(&self) -> &Value {
+        &self.metrics
+    }
 }
 
 impl Worker {
-    pub(crate) fn start(geometry: ContactGeometry<'_>) -> Result<Self, String> {
-        Self::start_with(geometry, None)
-    }
-
-    pub(crate) fn start_cancellable(
-        geometry: ContactGeometry<'_>,
-        cancel: Arc<AtomicBool>,
-    ) -> Result<Self, String> {
-        Self::start_with(geometry, Some(cancel))
-    }
-
     fn start_with(
         geometry: ContactGeometry<'_>,
         cancel: Option<Arc<AtomicBool>>,
@@ -175,6 +211,8 @@ impl Worker {
                 "-u",
                 "-c",
                 concat!(
+                    include_str!("../tools/ipc/memory_probe.py"),
+                    "\n",
                     include_str!("../tools/ipc/local_volume.py"),
                     "\n",
                     include_str!("../tools/ipc/worker.py")

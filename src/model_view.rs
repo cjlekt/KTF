@@ -160,7 +160,7 @@ pub(crate) struct BodyContact {
 
     chest_faces: Vec<[usize; 3]>,
     contact_edges: Vec<[usize; 2]>,
-    ipc: std::cell::RefCell<Option<crate::ipc_contact::Worker>>,
+    ipc: std::cell::RefCell<Option<crate::ipc_contact::SceneBackend>>,
     published: Vec<Vec3>,
     ipc_status: std::cell::RefCell<String>,
     contact_mobility: Vec<f32>,
@@ -683,7 +683,7 @@ impl BodyContact {
         let mut state = self.ipc.borrow_mut();
         let result = (|| {
             if state.is_none() {
-                *state = Some(crate::ipc_contact::Worker::start(self.ipc_geometry(surface))?);
+                *state = Some(crate::ipc_contact::SceneBackend::start(self.ipc_geometry(surface))?);
             }
             state.as_mut().expect("initialized IPC").advance(points)
         })();
@@ -2132,7 +2132,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires KTF_CONTACT_MODEL and KTF_IPC_PYTHON"]
+    #[ignore = "requires KTF_CONTACT_MODEL and an IPC backend"]
     fn ipc_imported_pose_progresses_without_crossings_or_excessive_stretch() {
         assert!(crate::ipc_contact::enabled());
         let (_, mut model) = contact_model();

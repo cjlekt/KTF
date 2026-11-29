@@ -1,0 +1,164 @@
+"""Compare IPC Toolkit 1.6.1 primitives and the KTF history across its two backends."""
+import ctypes as c
+import os
+from pathlib import Path
+import unittest
+
+import ipctk as ipc
+import numpy as np
+
+from worker import Tissue
+
+F32 = c.POINTER(c.c_float)
+F64 = c.POINTER(c.c_double)
+U32 = c.POINTER(c.c_uint32)
+
+
+class Geometry(c.Structure):
+    _fields_ = [
+        ("rest", F32), ("mobility", F32), ("vertices", c.c_size_t),
+        ("links", U32), ("link_count", c.c_size_t), ("chest", U32),
+        ("chest_count", c.c_size_t), ("limb", U32), ("limb_count", c.c_size_t),
+        ("threads", c.c_uint32), ("tissue", c.c_uint32),
+    ]
+
+
+class Volume(c.Structure):
+    _fields_ = [(name, c.c_double) for name in ("median_abs", "p95_abs", "min_ratio")] + [
+        ("inverted", c.c_uint64), ("present", c.c_uint32),
+    ]
+
+
+class Stats(c.Structure):
+    _fields_ = [(name, c.c_double) for name in (
+        "math_ms", "contact_ms", "derivative_ms", "linear_ms", "ccd_ms", "search_ms",
+        "boundary_ms", "wait_ms", "rms", "gap", "residual",
+    )] + [(name, c.c_uint64) for name in (
+        "contacts", "vv", "ev", "fv", "ee", "friction", "steps", "trials",
+        "boundary_copy_bytes", "tracked_buffer_growths",
+    )] + [("threads", c.c_uint32), ("peak_tasks", c.c_uint32),
+          ("volume_input", Volume), ("volume_output", Volume)]
+
+
+class Native:
+    def __init__(self, path, data, threads):
+        self.dll = c.CDLL(str(Path(path).resolve()))
+        self.dll.ktf_ipc_version.restype = c.c_uint32
+        if self.dll.ktf_ipc_version() != 1:
+            raise ValueError("Unsupported ABI version")
+        self.dll.ktf_ipc_create.argtypes = [c.POINTER(Geometry), c.POINTER(c.c_void_p), c.c_char_p, c.c_size_t]
+        self.dll.ktf_ipc_destroy.argtypes = [c.c_void_p]
+        self.dll.ktf_ipc_destroy.restype = None
+        self.dll.ktf_ipc_advance.argtypes = [c.c_void_p, F32, F32, c.c_size_t, c.POINTER(Stats), c.c_char_p, c.c_size_t]
+        self.dll.ktf_ipc_probe.argtypes = [c.c_void_p, F32, F32, F64, c.c_size_t, F64, F64, c.c_char_p, c.c_size_t]
+        self.handle = c.c_void_p()
+        rest, mobility = (np.asarray(data[key], dtype=np.float32, order="C")
+                          for key in ("rest", "mobility"))
+        links, chest, limb = (np.asarray(data[key], dtype=np.uint32, order="C")
+                              for key in ("links", "chest", "limb"))
+        self.n = len(rest)
+        init = Geometry(rest.ctypes.data_as(F32), mobility.ctypes.data_as(F32), self.n,
+                        links.ctypes.data_as(U32), len(links), chest.ctypes.data_as(U32), len(chest),
+                        limb.ctypes.data_as(U32), len(limb), threads, int(data["tissue"]))
+        self.error = c.create_string_buffer(512)
+        self.check(self.dll.ktf_ipc_create(c.byref(init), c.byref(self.handle), self.error, len(self.error)))
+        self.output = np.empty((self.n, 3), dtype=np.float32)
+
+    def close(self):
+        if self.handle:
+            self.dll.ktf_ipc_destroy(self.handle)
+            self.handle = c.c_void_p()
+
+    def check(self, result):
+        if result:
+            raise ValueError(self.error.value.decode("utf-8", errors="replace"))
+
+    def step(self, target):
+        target = np.asarray(target, dtype=np.float32, order="C")
+        stats = Stats()
+        self.check(self.dll.ktf_ipc_advance(self.handle, target.ctypes.data_as(F32),
+                   self.output.ctypes.data_as(F32), self.n, c.byref(stats), self.error, len(self.error)))
+        return self.output.copy(), stats
+
+    def probe(self, start, end, direction):
+        start, end = (np.asarray(x, dtype=np.float32, order="C") for x in (start, end))
+        direction = np.ascontiguousarray(direction, dtype=np.float64)
+        scalars = np.empty(4)
+        vectors = np.empty((4, 3 * self.n))
+        self.check(self.dll.ktf_ipc_probe(self.handle, start.ctypes.data_as(F32), end.ctypes.data_as(F32),
+                   direction.ctypes.data_as(F64), self.n, scalars.ctypes.data_as(F64),
+                   vectors.ctypes.data_as(F64), self.error, len(self.error)))
+        return scalars, vectors
+
+
+def scene(tissue=True):
+    base = np.array([[0., 0., 0.], [1., 0., 0.], [0., 1., 0.]], dtype=np.float32)
+    rest = np.vstack((base, base + np.array([.15, .10, .008], dtype=np.float32)))
+    return {"rest": rest.tolist(), "start": rest.tolist(), "chest": [[0, 1, 2]], "limb": [[3, 4, 5]],
+            "links": [[0, 1], [0, 2], [1, 2], [3, 4], [3, 5], [4, 5]],
+            "mobility": np.array([.04, .04, .04, 1., 1., 1.], dtype=np.float32).tolist(), "tissue": tissue}
+
+
+class NativeParity(unittest.TestCase):
+    def setUp(self):
+        self.path = os.environ["KTF_IPC_NATIVE"]
+        if ipc.__version__ != "1.6.1":
+            self.fail(f"Expected Python IPC 1.6.1, got {ipc.__version__}")
+
+    def backend(self, data, threads=1):
+        native = Native(self.path, data, threads)
+        self.addCleanup(native.close)
+        return native
+
+    def test_barrier_friction_derivatives_and_ccd(self):
+        data = scene()
+        native, python = self.backend(data), Tissue(data)
+        start = python.rest.copy()
+        end = start.astype(np.float32)
+        end[3:] += [.01, -.02, -.018]
+        end = end.astype(float)
+        drive = np.linspace(-0.5, .75, start.size)
+        scalars, vectors = native.probe(start, end, drive)
+        normal, tangent = ipc.NormalCollisions(), ipc.TangentialCollisions()
+        normal.build(python.mesh, start, .012, broad_phase=python.broad)
+        tangent.build(python.mesh, start, normal, python.barrier, .08)
+        motion = end - start
+        ccd = ipc.compute_collision_free_stepsize(python.mesh, start, end, broad_phase=python.broad)
+        self.assertGreater(len(normal), 0)
+        self.assertLess(ccd, 1.0)
+        np.testing.assert_allclose(scalars, [python.barrier(normal, python.mesh, start),
+                                   python.friction(tangent, python.mesh, motion), ccd, len(normal)],
+                                   rtol=1e-9, atol=1e-13)
+        projection = ipc.PSDProjectionMethod.CLAMP
+        np.testing.assert_allclose(vectors, [
+            python.barrier.gradient(normal, python.mesh, start).ravel(),
+            python.friction.gradient(tangent, python.mesh, motion).ravel(),
+            python.barrier.hessian(normal, python.mesh, start, projection) @ drive,
+            python.friction.hessian(tangent, python.mesh, motion, projection) @ drive,
+        ], rtol=1e-8, atol=1e-11)
+
+    def test_history_line_search_and_rejected_command(self):
+        for tissue in (False, True):
+            for threads in (1, 2, 4, 6, 8, 12):
+                with self.subTest(tissue=tissue, threads=threads):
+                    data = scene(tissue)
+                    native, python = self.backend(data, threads), Tissue(data)
+                    for pressure in (.1, .5, 1., 1., .65, .2, 0., 0.):
+                        target = python.rest.astype(np.float32)
+                        target[3:] += np.array([.04, -.02, -.04], dtype=np.float32) * pressure
+                        invalid = target.copy()
+                        invalid[0, 1] = np.nan
+                        with self.assertRaises(ValueError):
+                            native.step(invalid)
+                        expected = python.advance(target)
+                        actual, stats = native.step(target)
+                        np.testing.assert_allclose(actual, expected["positions"], rtol=2e-6, atol=2e-7)
+                        self.assertEqual(stats.steps, expected["iterations"])
+                        self.assertEqual(stats.trials, expected["trials"])
+                        self.assertEqual(stats.contacts, expected["contacts"])
+                        self.assertLessEqual(stats.peak_tasks, threads)
+                        self.assertFalse(ipc.has_intersections(python.mesh, actual.astype(float)))
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)
