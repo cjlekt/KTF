@@ -20,11 +20,57 @@ struct Uniforms {
     backlight: [f32; 4],
 }
 
+#[repr(C)]
+#[derive(Clone, Copy, PartialEq, Pod, Zeroable)]
+struct StaticVertex {
+    uv: [f32; 2],
+    rest: [f32; 3],
+}
+
+impl From<&Vertex> for StaticVertex {
+    fn from(vertex: &Vertex) -> Self {
+        Self { uv: vertex.uv, rest: vertex.dsn.rest_position }
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct DynamicVertex {
+    position: [f32; 3],
+    normal: [f32; 3],
+    edge_and_mask: [f32; 2],
+    strain: [[i16; 4]; 2],
+    rotation: [i16; 4],
+    raw_metric: [[i16; 4]; 2],
+    optics: [f32; 3],
+}
+
+impl From<&Vertex> for DynamicVertex {
+    fn from(v: &Vertex) -> Self {
+        Self {
+            position: v.position, normal: v.normal, edge_and_mask: v.edge_and_mask,
+            strain: v.dsn.strain, rotation: v.dsn.rotation, raw_metric: v.dsn.raw_metric,
+            optics: v.optics,
+        }
+    }
+}
+
+#[derive(Default, serde::Serialize)]
+pub(crate) struct Upload {
+    dynamic_bytes: usize,
+    static_bytes: usize,
+    staging_growths: usize,
+    rayon_workers_seen: u32,
+}
+
 struct Resources {
     pipeline: wgpu::RenderPipeline,
     binding: wgpu::BindGroup,
     uniforms: wgpu::Buffer,
     vertices: wgpu::Buffer,
+    static_vertices: wgpu::Buffer,
+    static_data: Vec<StaticVertex>,
+    staging: Vec<DynamicVertex>,
     indices: wgpu::Buffer,
     index_count: u32,
     materials: Vec<wgpu::BindGroup>,
@@ -302,11 +348,18 @@ pub fn init(state: &egui_wgpu::RenderState, vertices: &[Vertex], indices: &[u32]
             module: &shader,
             entry_point: Some("vs_main"),
             compilation_options: Default::default(),
-            buffers: &[wgpu::VertexBufferLayout {
-                array_stride: std::mem::size_of::<Vertex>() as u64,
-                step_mode: wgpu::VertexStepMode::Vertex,
-                attributes: &wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3, 2 => Float32x2, 3 => Float32x2, 4 => Float32x3, 5 => Snorm16x4, 6 => Snorm16x4, 7 => Snorm16x4, 8 => Snorm16x4, 9 => Snorm16x4, 10 => Float32x3],
-            }],
+            buffers: &[
+                wgpu::VertexBufferLayout {
+                    array_stride: std::mem::size_of::<DynamicVertex>() as u64,
+                    step_mode: wgpu::VertexStepMode::Vertex,
+                    attributes: &wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3, 3 => Float32x2, 5 => Snorm16x4, 6 => Snorm16x4, 7 => Snorm16x4, 8 => Snorm16x4, 9 => Snorm16x4, 10 => Float32x3],
+                },
+                wgpu::VertexBufferLayout {
+                    array_stride: std::mem::size_of::<StaticVertex>() as u64,
+                    step_mode: wgpu::VertexStepMode::Vertex,
+                    attributes: &wgpu::vertex_attr_array![2 => Float32x2, 4 => Float32x3],
+                },
+            ],
         },
         primitive: wgpu::PrimitiveState::default(),
         depth_stencil: Some(wgpu::DepthStencilState {
@@ -356,9 +409,16 @@ pub fn init(state: &egui_wgpu::RenderState, vertices: &[Vertex], indices: &[u32]
             },
         ],
     });
+    let staging: Vec<_> = vertices.iter().map(DynamicVertex::from).collect();
+    let static_data: Vec<_> = vertices.iter().map(StaticVertex::from).collect();
+    let static_vertices = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        label: Some("KTF static vertex attributes"),
+        contents: bytemuck::cast_slice(&static_data),
+        usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+    });
     let vertex_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
         label: Some("KTF surface vertices"),
-        contents: bytemuck::cast_slice(vertices),
+        contents: bytemuck::cast_slice(&staging),
         usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
     });
     let index_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -377,6 +437,9 @@ pub fn init(state: &egui_wgpu::RenderState, vertices: &[Vertex], indices: &[u32]
         binding,
         uniforms,
         vertices: vertex_buffer,
+        static_vertices,
+        static_data,
+        staging,
         indices: index_buffer,
         index_count: indices.len() as u32,
         materials,
@@ -417,6 +480,51 @@ pub struct Display {
     pub lighting: SkinLighting,
 }
 
+impl Resources {
+    fn upload(&mut self, queue: &wgpu::Queue, vertices: &[Vertex], parallel: bool) -> Upload {
+        assert_eq!(vertices.len(), self.static_data.len(), "surface topology changed without init");
+        let growth = self.staging.capacity();
+        self.staging.resize(vertices.len(), DynamicVertex::zeroed());
+        let workers = std::sync::atomic::AtomicU64::new(0);
+        if let Some(pool) = (parallel && vertices.len() >= 8192).then(crate::core::pool).flatten() {
+            use rayon::prelude::*;
+            pool.install(|| {
+                self.staging.par_chunks_mut(4096).zip(vertices.par_chunks(4096)).for_each(|(out, input)| {
+                    if let Some(i) = rayon::current_thread_index().filter(|&i| i < 64) {
+                        workers.fetch_or(1u64 << i, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    for (out, vertex) in out.iter_mut().zip(input) { *out = vertex.into(); }
+                });
+            });
+        } else {
+            for (out, vertex) in self.staging.iter_mut().zip(vertices) { *out = vertex.into(); }
+        }
+        let mut static_dirty = false;
+        for (previous, vertex) in self.static_data.iter_mut().zip(vertices) {
+            let current = StaticVertex::from(vertex);
+            if *previous != current {
+                *previous = current;
+                static_dirty = true;
+            }
+        }
+        if static_dirty {
+            queue.write_buffer(&self.static_vertices, 0, bytemuck::cast_slice(&self.static_data));
+        }
+        queue.write_buffer(&self.vertices, 0, bytemuck::cast_slice(&self.staging));
+        Upload {
+            dynamic_bytes: std::mem::size_of_val(self.staging.as_slice()),
+            static_bytes: if static_dirty { std::mem::size_of_val(self.static_data.as_slice()) } else { 0 },
+            staging_growths: usize::from(self.staging.capacity() != growth),
+            rayon_workers_seen: workers.into_inner().count_ones(),
+        }
+    }
+}
+
+pub fn upload(state: &egui_wgpu::RenderState, vertices: &[Vertex], parallel: bool) -> Upload {
+    state.renderer.write().callback_resources.get_mut::<Resources>()
+        .expect("KTF renderer is initialized").upload(&state.queue, vertices, parallel)
+}
+
 pub fn draw(
     painter: &egui::Painter,
     rect: egui::Rect,
@@ -454,11 +562,11 @@ impl egui_wgpu::CallbackTrait for DrawSurface {
         _encoder: &mut wgpu::CommandEncoder,
         resources: &mut CallbackResources,
     ) -> Vec<wgpu::CommandBuffer> {
-        let gpu = &resources
-            .get::<Resources>()
+        let gpu = resources
+            .get_mut::<Resources>()
             .expect("KTF renderer is initialized");
         if let Some(vertices) = &self.updates {
-            queue.write_buffer(&gpu.vertices, 0, bytemuck::cast_slice(vertices));
+            gpu.upload(queue, vertices, false);
         }
         let lamp = Quat::from_rotation_y(self.display.lighting.angle_degrees.to_radians())
             * self.view_projection.row(3).truncate().normalize_or_zero();
@@ -503,6 +611,7 @@ impl egui_wgpu::CallbackTrait for DrawSurface {
         pass.set_pipeline(&gpu.pipeline);
         pass.set_bind_group(0, &gpu.binding, &[]);
         pass.set_vertex_buffer(0, gpu.vertices.slice(..));
+        pass.set_vertex_buffer(1, gpu.static_vertices.slice(..));
         pass.set_index_buffer(gpu.indices.slice(..), wgpu::IndexFormat::Uint32);
         for (range, material) in &gpu.ranges {
             pass.set_bind_group(1, &gpu.materials[*material], &[]);

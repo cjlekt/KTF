@@ -1913,6 +1913,20 @@ impl ImportedRig {
         drivers: &[(usize, f32)],
         adjustments: &[Option<(usize, usize, f32)>],
     ) -> Vec<Vec3> {
+        let mut positions = Vec::new();
+        self.evaluate_weighted_into(clip, time, offsets, motion, drivers, adjustments, &mut positions);
+        positions
+    }
+
+    pub(crate) fn evaluate_pose_into(&mut self, offsets: &[Vec3], positions: &mut Vec<Vec3>) {
+        self.evaluate_weighted_into(None, 0.0, offsets, None, &[], &[], positions);
+    }
+
+    fn evaluate_weighted_into(
+        &mut self, clip: Option<usize>, time: f32, offsets: &[Vec3],
+        motion: Option<(&Retarget, &MotionPose)>, drivers: &[(usize, f32)],
+        adjustments: &[Option<(usize, usize, f32)>], positions: &mut Vec<Vec3>,
+    ) {
         for (i, node) in self.nodes.iter().enumerate() {
             self.local[i] = node.rest;
             self.weights[i].copy_from_slice(&node.weights);
@@ -2007,7 +2021,8 @@ impl ImportedRig {
             }
         }
         self.refresh_driver_normals();
-        let mut positions = Vec::with_capacity(self.meshes.iter().map(|m| m.vertices.len()).sum());
+        positions.clear();
+        positions.reserve(self.meshes.iter().map(|m| m.vertices.len()).sum());
         for mesh in &self.meshes {
             for vertex in &mesh.vertices {
                 let source = vertex.rest
@@ -2063,7 +2078,6 @@ impl ImportedRig {
                 positions.push(self.normalize_point(world));
             }
         }
-        positions
     }
 }
 

@@ -247,6 +247,11 @@ impl Model {
         }
     }
     fn finish_paint(&mut self, commit: bool) {
+        self.record_paint(commit);
+        self.pose();
+    }
+
+    fn record_paint(&mut self, commit: bool) {
         let stroke = self.paint.stroke.take().unwrap();
         let changes = stroke.finish(&mut self.paint.sim.as_mut().unwrap().positions, commit);
         if !changes.is_empty() {
@@ -255,6 +260,5 @@ impl Model {
                     .record_driver(self.rig.driver_pose(), &local);
             }
         }
-        self.pose();
     }
 }

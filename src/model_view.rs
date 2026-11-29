@@ -161,6 +161,7 @@ pub(crate) struct BodyContact {
     chest_faces: Vec<[usize; 3]>,
     contact_edges: Vec<[usize; 2]>,
     ipc: std::cell::RefCell<Option<crate::ipc_contact::Worker>>,
+    published: Vec<Vec3>,
     ipc_status: std::cell::RefCell<String>,
     contact_mobility: Vec<f32>,
     previous_surface: std::cell::RefCell<Vec<Vec3>>,
@@ -283,6 +284,7 @@ impl BodyContact {
             chest_faces,
             contact_edges: contact_edges.into_iter().collect(),
             ipc: Default::default(),
+            published: Vec::new(),
             ipc_status: Default::default(),
             contact_mobility,
             previous_surface: Default::default(),
@@ -667,6 +669,15 @@ impl BodyContact {
         quality
     }
 
+    fn ipc_input(&self, surface: &Surface) -> serde_json::Value {
+        use crate::ipc_contact::xyz;
+        serde_json::json!({
+            "rest": xyz(&surface.rest), "start": xyz(&surface.rest),
+            "links": self.contact_edges, "mobility": self.contact_mobility,
+            "chest": self.chest_faces, "limb": self.triangles,
+        })
+    }
+
     fn advance_ipc(&self, surface: &Surface, points: &mut [Vec3]) {
         if self.chest_faces.is_empty() || self.triangles.is_empty() {
             return;
@@ -674,12 +685,7 @@ impl BodyContact {
         let mut state = self.ipc.borrow_mut();
         let result = (|| {
             if state.is_none() {
-                use crate::ipc_contact::xyz;
-                let init = serde_json::json!({
-                    "rest": xyz(&surface.rest), "start": xyz(&surface.rest),
-                    "links": self.contact_edges, "mobility": self.contact_mobility,
-                    "chest": self.chest_faces, "limb": self.triangles,
-                });
+                let init = self.ipc_input(surface);
                 *state = Some(crate::ipc_contact::Worker::start(init, &surface.rest)?);
             }
             state.as_mut().expect("initialized IPC").advance(points)
@@ -1130,7 +1136,6 @@ impl Model {
         self.adaptive = old.adaptive;
         self.rig.preserve_volume = old.rig.preserve_volume;
         self.set_skin(old.skin.is_some());
-        self.pose();
     }
     fn author_surface(&self) -> Surface {
         if self.rig.appearance.author_faces.is_empty() {
@@ -1162,13 +1167,17 @@ impl Model {
     }
 
     fn posed_body(&mut self) -> Vec<Vec3> {
-        let mut points = self.surface_with_drivers();
         if crate::ipc_contact::enabled() {
+            if !self.leg_contact.published.is_empty() {
+                return self.leg_contact.published.clone();
+            }
+            let mut points = self.surface_with_drivers();
             if let Some(worker) = self.leg_contact.ipc.borrow().as_ref() {
                 points.copy_from_slice(&worker.last);
             }
             return points;
         }
+        let mut points = self.surface_with_drivers();
         self.leg_contact
             .contact_quality
             .set(ContactQuality::default());
@@ -1185,13 +1194,24 @@ impl Model {
 
     fn surface_with_drivers(&mut self) -> Vec<Vec3> {
         let mut p = self.base_body();
+        self.add_pose_drivers(&mut p);
+        p
+    }
+
+    fn add_pose_drivers(&self, p: &mut [Vec3]) {
         if !self.paint.layers[0].drivers.is_empty() {
             let offsets = self.paint.offsets(&self.rig, 0, p.len());
             for (v, d) in p.iter_mut().zip(offsets) {
                 *v += d;
             }
         }
-        p
+    }
+
+    fn ipc_support_into(&mut self, output: &mut Vec<Vec3>) {
+        let girdle = self.rig.shoulder_girdle_offsets(self.arms, &self.offsets);
+        self.rig.evaluate_pose_into(girdle.as_deref().unwrap_or(&self.offsets), output);
+        self.gravity.apply(output);
+        self.add_pose_drivers(output);
     }
     fn base_body(&mut self) -> Vec<Vec3> {
         let girdle = self.rig.shoulder_girdle_offsets(self.arms, &self.offsets);
@@ -1285,8 +1305,12 @@ impl Model {
             .any(|&id| self.offsets[id].length_squared() > 1e-8);
         self.leg_contact
             .advance_imported(&self.surface, &mut positions, active);
-        if let Some(c) = &mut self.contact {
-            c.sim.set_imported_support(positions.clone());
+        self.update_pose_mesh(&positions, true);
+    }
+
+    fn update_pose_mesh(&mut self, positions: &[Vec3], reset_contact: bool) {
+        if let Some(c) = self.contact.as_mut().filter(|_| reset_contact) {
+            c.sim.set_imported_support(positions.to_vec());
             c.sim.reset();
             c.active = false;
             c.grab = None;
@@ -1294,10 +1318,10 @@ impl Model {
         }
         if let Some(layer) = &mut self.skin {
             self.rig
-                .animation_fold_zones(&layer.joints, &positions, &mut layer.zones);
+                .animation_fold_zones(&layer.joints, positions, &mut layer.zones);
             layer.normals.measure(
                 &self.surface,
-                &positions,
+                positions,
                 &Default::default(),
                 &self.mask,
                 1.0,
@@ -1305,13 +1329,25 @@ impl Model {
             layer.normals.restrict_animated_folds(&layer.zones);
         }
         self.mesh
-            .update(&self.surface, &positions, &self.gravity.weights, false);
+            .update(&self.surface, positions, &self.gravity.weights, false);
         self.paint
-            .shade(&self.rig, &self.surface, &mut self.mesh, &positions);
+            .shade(&self.rig, &self.surface, &mut self.mesh, positions);
+    }
+
+    fn refresh_published_mesh(&mut self) {
+        let positions = std::mem::take(&mut self.leg_contact.published);
+        if !positions.is_empty() { self.update_pose_mesh(&positions, false); }
+        self.leg_contact.published = positions;
     }
 }
 
 pub struct Viewer {
+    core: Option<crate::core::Core>,
+    core_dirty: bool,
+    core_reset_pending: bool,
+    spare_positions: Vec<Vec3>,
+    spare_target: Vec<Vec3>,
+    audit_drives_core: bool,
     level: usize,
     alternate: Option<Model>,
     renderer: RenderState,
@@ -1339,6 +1375,12 @@ impl Viewer {
             style.visuals.widgets.active.bg_fill = egui::Color32::from_rgb(45, 116, 118);
         });
         let mut viewer = Self {
+            core: None,
+            core_dirty: false,
+            core_reset_pending: false,
+            spare_positions: Vec::new(),
+            spare_target: Vec::new(),
+            audit_drives_core: false,
             level: 0,
             alternate: None,
             renderer: cc.wgpu_render_state.clone().expect("wgpu renderer"),
@@ -1355,6 +1397,60 @@ impl Viewer {
         };
         viewer.open(&cc.egui_ctx);
         viewer
+    }
+
+    fn attach_core(&mut self, ctx: &egui::Context) {
+        self.core = None;
+        self.core_dirty = false;
+        self.core_reset_pending = false;
+        self.spare_positions = Vec::new();
+        self.spare_target = Vec::new();
+        let Some(model) = self.model.as_mut() else { return; };
+        if !crate::core::enabled() || model.leg_contact.chest_faces.is_empty()
+            || model.leg_contact.triangles.is_empty() {
+            model.pose();
+            return;
+        }
+        model.leg_contact.published.clear();
+        model.leg_contact.ipc_status.replace("IPC · ожидание первой позы".into());
+        match crate::core::Core::start(model.leg_contact.ipc_input(&model.surface),
+            model.surface.rest.clone(), ctx.clone()) {
+            Ok(core) => { self.core = Some(core); self.core_dirty = true; }
+            Err(error) => { self.error = error; }
+        }
+    }
+
+    fn submit_pose(&mut self) -> Result<(), String> {
+        let core = self.core.as_mut().ok_or("No background IPC scene")?;
+        if core.busy() { return Err("IPC already processing a pose".into()); }
+        let model = self.model.as_mut().ok_or("No imported model")?;
+        let started = std::time::Instant::now();
+        let old_capacity = self.spare_target.capacity();
+        if self.core_reset_pending {
+            let neutral = vec![Vec3::ZERO; model.offsets.len()];
+            let requested = std::mem::replace(&mut model.offsets, neutral);
+            model.ipc_support_into(&mut self.spare_target);
+            model.offsets = requested;
+        } else {
+            model.ipc_support_into(&mut self.spare_target);
+        }
+        core.submit(std::mem::take(&mut self.spare_target), std::mem::take(&mut self.spare_positions),
+            started, old_capacity)?;
+        model.leg_contact.ipc_status.replace("IPC · расчёт позы".into());
+        if self.core_reset_pending {
+            self.core_reset_pending = false;
+        } else {
+            self.core_dirty = false;
+        }
+        Ok(())
+    }
+
+    fn publish_pose(&mut self, frame: crate::core::Frame) {
+        let model = self.model.as_mut().expect("IPC scene has a model");
+        model.update_pose_mesh(&frame.positions, true);
+        self.spare_target = frame.target;
+        self.spare_positions = std::mem::replace(&mut model.leg_contact.published, frame.positions);
+        model.leg_contact.ipc_status.replace(frame.status);
     }
 
     fn open(&mut self, ctx: &egui::Context) {
@@ -1380,6 +1476,8 @@ impl Viewer {
             let old = self.alternate.as_ref().unwrap();
             let new = self.model.as_mut().unwrap();
             new.copy_pose(old);
+            self.attach_core(ctx);
+            let new = self.model.as_ref().unwrap();
             render::init(&self.renderer, &new.mesh.vertices, &new.mesh.indices);
             render::set_imported_materials(&self.renderer, &new.rig.appearance);
             self.polygon_layout = None;
@@ -1457,7 +1555,6 @@ impl Viewer {
         };
         model.paint.bind(&model.rig, &model.surface);
         if !switch {
-            model.pose();
             self.loaded_path = Some(path.to_owned());
         }
         ctx.send_viewport_cmd(egui::ViewportCommand::Title(format!(
@@ -1474,11 +1571,13 @@ impl Viewer {
             self.camera = Camera::for_body();
         }
         self.level = level;
+        self.model = Some(model);
+        self.error.clear();
+        self.attach_core(ctx);
+        let model = self.model.as_ref().unwrap();
         render::init(&self.renderer, &model.mesh.vertices, &model.mesh.indices);
         render::set_imported_materials(&self.renderer, &model.rig.appearance);
         self.polygon_layout = None;
-        self.model = Some(model);
-        self.error.clear();
     }
 }
 
@@ -1490,6 +1589,16 @@ impl eframe::App for Viewer {
         }
         let mut changed = false;
         let mut refresh_colors = false;
+        if let Some(reply) = self.core.as_mut().filter(|_| !self.audit_drives_core).and_then(|core| core.poll()) {
+            match reply {
+                Ok(frame) => { self.publish_pose(frame); refresh_colors = true; }
+                Err(error) => {
+                    self.error = error;
+                    self.core_dirty = false;
+                    self.core_reset_pending = false;
+                }
+            }
+        }
         egui::SidePanel::left("import_controls")
             .default_width(304.0)
             .show(ctx, |ui| {
@@ -1545,7 +1654,7 @@ impl eframe::App for Viewer {
                         ui.label(warning);
                     }
                     ui.separator();
-                    refresh_colors = ui
+                    refresh_colors |= ui
                         .checkbox(&mut self.show_polygon_strain, "Деформация полигонов")
                         .changed();
                     if self.show_polygon_strain {
@@ -1580,7 +1689,10 @@ impl eframe::App for Viewer {
                             .changed()
                         {
                             model.set_skin(enabled);
-                            changed = true;
+                            if self.core.is_some() {
+                                model.refresh_published_mesh();
+                                refresh_colors = true;
+                            } else { changed = true; }
                         }
                         if model.breasts.iter().any(Option::is_some) {
                             changed |= ui.add_enabled(!experimental_ipc,
@@ -1679,9 +1791,16 @@ impl eframe::App for Viewer {
                                 )
                                 .changed();
                         }
-                        if ui.button("Сбросить позу").clicked() {
+                        if ui.add_enabled(!self.core_reset_pending, egui::Button::new("Сбросить позу")).clicked() {
                             model.offsets.fill(Vec3::ZERO);
-                            changed = true;
+                            if self.core.is_some() {
+                                // A reset is an ordered step even if another pose arrives before submission.
+                                self.core_reset_pending = true;
+                                self.core_dirty = false;
+                                changed = false;
+                            } else {
+                                changed = true;
+                            }
                         }
                     }
                 });
@@ -1709,8 +1828,13 @@ impl eframe::App for Viewer {
                 self.camera.zoom(ui.input(|i| i.raw_scroll_delta.y));
             }
             if changed {
-                model.pose();
+                if self.core.is_some() { self.core_dirty = true; changed = false; }
+                else { model.pose(); }
             }
+            let settled = self.core.as_ref().is_none_or(|core| {
+                !core.busy() && !self.core_dirty && !self.core_reset_pending
+                    && !model.leg_contact.published.is_empty()
+            });
             let (pressed, held, cursor) = ctx.input(|i| {
                 (
                     i.pointer.primary_pressed(),
@@ -1721,7 +1845,7 @@ impl eframe::App for Viewer {
             if self.tool == TouchTool::Driver {
                 let escape = ctx.input(|i| i.key_pressed(egui::Key::Escape) || !i.focused);
                 let force = model.paint.read_pressure(ctx);
-                if pressed && response.hovered() && model.paint.stroke.is_none() {
+                if settled && pressed && response.hovered() && model.paint.stroke.is_none() {
                     if let Some(pos) = cursor {
                         let eye = self.camera.position();
                         let ray = self.camera.ray(
@@ -1736,7 +1860,11 @@ impl eframe::App for Viewer {
                 }
                 if model.paint.stroke.is_some() {
                     if escape || !held {
-                        model.finish_paint(!escape);
+                        if self.core.is_some() {
+                            model.record_paint(!escape);
+                            if !escape && !model.paint.relief { self.core_dirty = true; }
+                            else { model.refresh_published_mesh(); }
+                        } else { model.finish_paint(!escape); }
                         changed = true;
                     } else if let Some(pos) = cursor {
                         let eye = self.camera.position();
@@ -1753,13 +1881,17 @@ impl eframe::App for Viewer {
                     }
                 }
             } else if model.paint.stroke.is_some() {
-                model.finish_paint(false);
+                if self.core.is_some() {
+                    model.record_paint(false);
+                    model.refresh_published_mesh();
+                } else { model.finish_paint(false); }
                 changed = true;
             }
             if matches!(self.tool, TouchTool::Pinch | TouchTool::Press)
                 && pressed
                 && response.hovered()
                 && model.contact.is_none()
+                && settled
             {
                 let mut sim = crate::physics::Simulation::imported(model.author_surface());
                 sim.set_subcutaneous(model.rig.subcutaneous_map(&model.surface.rest));
@@ -1774,7 +1906,7 @@ impl eframe::App for Viewer {
                     accumulator: 0.0,
                 });
             }
-            if let Some(c) = &mut model.contact {
+            if let Some(c) = model.contact.as_mut().filter(|_| settled) {
                 if !held || self.tool == TouchTool::Camera {
                     c.grab = None;
                 }
@@ -1856,7 +1988,7 @@ impl eframe::App for Viewer {
                 }
             }
             let pending = model.skin.as_ref().is_some_and(|s| s.normals.pending);
-            if changed || pending {
+            if changed || refresh_colors || pending {
                 changed |= model.advance_skin(ctx.input(|i| i.stable_dt));
                 if model.skin.as_ref().is_some_and(|s| s.normals.pending) {
                     ctx.request_repaint();
@@ -1875,10 +2007,13 @@ impl eframe::App for Viewer {
             let upload = diagnostic
                 .as_deref()
                 .or_else(|| (changed || refresh_colors).then_some(model.mesh.vertices.as_slice()));
+            if let Some(vertices) = upload {
+                render::upload(&self.renderer, vertices, self.core.as_ref().is_some_and(|core| !core.busy()));
+            }
             render::draw(
                 ui.painter(),
                 rect,
-                upload,
+                None,
                 self.camera.view_projection(rect.aspect_ratio()),
                 self.camera.position(),
                 render::Display {
@@ -1906,6 +2041,16 @@ impl eframe::App for Viewer {
                 }
             }
         });
+        if !self.audit_drives_core && (self.core_dirty || self.core_reset_pending)
+            && self.core.as_ref().is_some_and(|core| !core.busy())
+            && self.model.as_ref().is_some_and(|model| model.paint.stroke.is_none())
+        {
+            if let Err(error) = self.submit_pose() {
+                self.error = error;
+                self.core_dirty = false;
+                self.core_reset_pending = false;
+            }
+        }
     }
 }
 

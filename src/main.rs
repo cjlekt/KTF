@@ -1,6 +1,7 @@
 mod app;
 mod body_mesh;
 mod camera;
+mod core;
 mod data;
 mod dynamic_normals;
 mod imported_rig;

@@ -14,6 +14,10 @@ struct Audit {
     views: fs::File,
     poses: Vec<(String, Vec3)>,
     pose_index: usize,
+    warm_done: bool,
+    waiting: bool,
+    last_pending_update: Option<Instant>,
+    pending_updates: Vec<f64>,
     shots: Vec<&'static str>,
     pending: Option<(String, Instant, bool)>,
     error: std::sync::Arc<std::sync::Mutex<Option<String>>>,
@@ -75,8 +79,23 @@ fn edges(body: &BodyContact, surface: &Surface, points: &[Vec3]) -> [f32; 3] {
 }
 
 impl Audit {
-    fn next_pose(&mut self) -> Result<(), String> {
-        let (stage, pose) = &self.poses[self.pose_index];
+    fn next_pose(&mut self) -> Result<bool, String> {
+        let asynchronous = self.viewer.core.is_some();
+        // Match the original Viewer constructor's neutral solve before frame 0.
+        if asynchronous && !self.warm_done {
+            if !self.waiting {
+                self.viewer.submit_pose()?;
+                self.waiting = true;
+            }
+            if let Some(frame) = self.viewer.core.as_mut().and_then(|c| c.poll()) {
+                self.viewer.publish_pose(frame?);
+                self.warm_done = true;
+                self.waiting = false;
+            }
+            return Ok(false);
+        }
+
+        let (stage, pose) = self.poses[self.pose_index].clone();
         let model = self
             .viewer
             .model
@@ -84,32 +103,112 @@ impl Audit {
             .ok_or_else(|| self.viewer.error.clone())?;
         let shoulder = model.arms[0].ok_or("Left shoulder missing")?;
         model.joint = Some(shoulder);
-        model.offsets[shoulder] = *pose;
-        let support = model.surface_with_drivers();
-        let clock = Instant::now();
-        model.pose();
-        let ms = clock.elapsed().as_secs_f64() * 1000.0;
-        let worker = model.leg_contact.ipc.borrow();
-        let worker = worker.as_ref().ok_or("IPC unavailable")?;
-        let status = model.leg_contact.ipc_status.borrow();
-        if !status.contains("RMS") {
-            return Err(status.clone());
-        }
-        let input =
-            model
-                .leg_contact
-                .contact_quality(&model.surface, &model.surface.rest, &support);
+        model.offsets[shoulder] = pose;
+
+        let frame = if asynchronous {
+            if !self.waiting {
+                self.viewer.submit_pose()?;
+                self.waiting = true;
+                self.last_pending_update = None;
+                self.pending_updates.clear();
+            }
+            let Some(result) = self.viewer.core.as_mut().and_then(|c| c.poll()) else {
+                let now = Instant::now();
+                if let Some(previous) = self.last_pending_update.replace(now) {
+                    self.pending_updates
+                        .push(now.duration_since(previous).as_secs_f64() * 1000.0);
+                }
+                return Ok(false);
+            };
+            self.waiting = false;
+            Some(result?)
+        } else {
+            None
+        };
+
+        let model = self.viewer.model.as_mut().unwrap();
+        let clock = frame.as_ref().map_or_else(Instant::now, |f| f.submitted);
+        let (support, positions, solver, revision) = if let Some(f) = &frame {
+            (
+                &f.target[..],
+                &f.positions[..],
+                f.metrics.clone(),
+                json!([f.revision.scene, f.revision.step]),
+            )
+        } else {
+            // Keep the synchronous audit route for control measurements.
+            let support = model.surface_with_drivers();
+            model.pose();
+            let ms = clock.elapsed().as_secs_f64() * 1000.0;
+            let (solver, values) = {
+                let worker = model.leg_contact.ipc.borrow();
+                let worker = worker.as_ref().ok_or("IPC unavailable")?;
+                let status = model.leg_contact.ipc_status.borrow();
+                if !status.contains("RMS") {
+                    return Err(status.clone());
+                }
+                (
+                    worker.audit_metrics().clone(),
+                    Self::pose_metrics(model, &support, &worker.last),
+                )
+            };
+            let upload = render::upload(&self.viewer.renderer, &model.mesh.vertices, false);
+            self.write_pose(
+                &stage,
+                pose,
+                ms,
+                values,
+                solver,
+                serde_json::Value::Null,
+                Some(upload),
+            )?;
+            return Ok(true);
+        };
+        let elapsed_before_diagnostics = clock.elapsed();
+        // Compute diagnostic values before moving the accepted and target buffers back to the viewer.
+        let values = Self::pose_metrics(model, support, positions);
+        let publishing = Instant::now();
+        self.viewer.publish_pose(frame.unwrap());
+        let ms = (elapsed_before_diagnostics + publishing.elapsed()).as_secs_f64() * 1000.0;
+        let model = self.viewer.model.as_ref().unwrap();
+        let upload = render::upload(&self.viewer.renderer, &model.mesh.vertices, true);
+        self.write_pose(&stage, pose, ms, values, solver, revision, Some(upload))?;
+        Ok(true)
+    }
+
+    fn pose_metrics(model: &Model, support: &[Vec3], positions: &[Vec3]) -> serde_json::Value {
+        let input = model
+            .leg_contact
+            .contact_quality(&model.surface, &model.surface.rest, support);
         let output =
             model
                 .leg_contact
-                .contact_quality(&model.surface, &model.surface.rest, &worker.last);
-        let metrics = json!({
-            "frame": self.pose_index, "stage": stage, "pose": pose.to_array(), "ms": ms,
+                .contact_quality(&model.surface, &model.surface.rest, positions);
+        json!({
             "vertices": model.surface.rest.len(), "triangles": model.surface.body_faces.len(), "bones":model.rig.joint_ids.len(),
-            "input": {"crossings": input.crossings, "depth": input.signed_depth, "edge": edges(&model.leg_contact,&model.surface,&support)},
-            "output": {"crossings": output.crossings, "depth": output.signed_depth, "edge": edges(&model.leg_contact,&model.surface,&worker.last)},
-            "solver": worker.audit_metrics(),
-        });
+            "input": {"crossings": input.crossings, "depth": input.signed_depth, "edge": edges(&model.leg_contact,&model.surface,support)},
+            "output": {"crossings": output.crossings, "depth": output.signed_depth, "edge": edges(&model.leg_contact,&model.surface,positions)},
+        })
+    }
+
+    fn write_pose(
+        &mut self,
+        stage: &str,
+        pose: Vec3,
+        ms: f64,
+        mut metrics: serde_json::Value,
+        solver: serde_json::Value,
+        revision: serde_json::Value,
+        upload: Option<render::Upload>,
+    ) -> Result<(), String> {
+        metrics["frame"] = json!(self.pose_index);
+        metrics["stage"] = json!(stage);
+        metrics["pose"] = json!(pose.to_array());
+        metrics["ms"] = json!(ms);
+        metrics["solver"] = solver;
+        metrics["revision"] = revision;
+        metrics["ui_pending_tick_ms"] = json!(self.pending_updates);
+        metrics["upload"] = json!(upload);
         writeln!(self.log, "{metrics}").map_err(|e| e.to_string())?;
         self.shots = if self.pose_index == 25 || self.pose_index == 36 {
             vec![
@@ -177,8 +276,10 @@ impl Audit {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             return Ok(());
         }
-        if self.shots.is_empty() {
-            self.next_pose()?;
+        if self.shots.is_empty() && !self.next_pose()? {
+            eframe::App::update(&mut self.viewer, ctx, frame);
+            ctx.request_repaint_after(Duration::from_millis(16));
+            return Ok(());
         }
         let shot = self.shots.pop().unwrap();
         let model = self.viewer.model.as_ref().unwrap();
@@ -213,12 +314,6 @@ impl Audit {
         self.viewer.camera = camera;
         self.viewer.show_polygon_strain = shot == "grid";
         self.viewer.polygon_layout = None;
-        render::init(
-            &self.viewer.renderer,
-            &model.mesh.vertices,
-            &model.mesh.indices,
-        );
-        render::set_imported_materials(&self.viewer.renderer, &model.rig.appearance);
         eframe::App::update(&mut self.viewer, ctx, frame);
         let name = format!("{:03}-{shot}", self.pose_index);
         self.pending = Some((name, Instant::now(), false));
@@ -255,13 +350,19 @@ pub(crate) fn run(model: PathBuf, output: PathBuf) -> Result<(), Box<dyn std::er
         "KTF · IPC audit",
         options,
         Box::new(move |cc| {
+            let mut viewer = Viewer::new(cc, &model);
+            viewer.audit_drives_core = true;
             Ok(Box::new(Audit {
-                viewer: Viewer::new(cc, &model),
+                viewer,
                 output,
                 log,
                 views,
                 poses: poses(),
                 pose_index: 0,
+                warm_done: false,
+                waiting: false,
+                last_pending_update: None,
+                pending_updates: Vec::new(),
                 shots: Vec::new(),
                 pending: None,
                 error: shared_error,

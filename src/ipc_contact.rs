@@ -2,11 +2,56 @@ use glam::Vec3;
 use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Write};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    mpsc, Arc,
+};
+use std::time::{Duration, Instant};
+
+type Exchange = Result<(Value, Vec<u8>, usize, bool), String>;
+
+fn transport(
+    mut input: ChildStdin,
+    output: ChildStdout,
+    commands: mpsc::Receiver<Vec<u8>>,
+    replies: mpsc::SyncSender<Exchange>,
+) {
+    let mut output = BufReader::new(output);
+    let mut line = String::new();
+    while let Ok(request) = commands.recv() {
+        let capacity = line.capacity();
+        let result = (|| {
+            input
+                .write_all(&request)
+                .and_then(|_| input.flush())
+                .map_err(|e| e.to_string())?;
+            loop {
+                line.clear();
+                if output.read_line(&mut line).map_err(|e| e.to_string())? == 0 {
+                    return Err("IPC worker exited".into());
+                }
+                if let Some(payload) = line.strip_prefix("KTF_IPC ") {
+                    let reply =
+                        serde_json::from_str::<Value>(payload).map_err(|e| e.to_string())?;
+                    return Ok((reply, request, line.len(), line.capacity() != capacity));
+                }
+            }
+        })();
+        let failed = result.is_err();
+        if replies.send(result).is_err() || failed {
+            break;
+        }
+    }
+}
 
 pub(crate) struct Worker {
     child: Child,
-    input: ChildStdin,
-    output: BufReader<ChildStdout>,
+    commands: mpsc::SyncSender<Vec<u8>>,
+    replies: mpsc::Receiver<Exchange>,
+    request: Vec<u8>,
+    cancel: Option<Arc<AtomicBool>>,
+    deadline: Duration,
+    bridge: [usize; 3],
     pub(crate) last: Vec<Vec3>,
     metrics: Value,
 }
@@ -17,6 +62,22 @@ pub(crate) fn enabled() -> bool {
 
 impl Worker {
     pub(crate) fn start(init: Value, start: &[Vec3]) -> Result<Self, String> {
+        Self::start_with(init, start, None)
+    }
+
+    pub(crate) fn start_cancellable(
+        init: Value,
+        start: &[Vec3],
+        cancel: Arc<AtomicBool>,
+    ) -> Result<Self, String> {
+        Self::start_with(init, start, Some(cancel))
+    }
+
+    fn start_with(
+        init: Value,
+        start: &[Vec3],
+        cancel: Option<Arc<AtomicBool>>,
+    ) -> Result<Self, String> {
         let executable = std::env::var_os("KTF_IPC_PYTHON").ok_or("KTF_IPC_PYTHON missing")?;
         let mut command = Command::new(executable);
         command
@@ -31,6 +92,8 @@ impl Worker {
                 ),
             ])
             .env("OPENBLAS_NUM_THREADS", "1")
+            .env("OMP_NUM_THREADS", "1")
+            .env("MKL_NUM_THREADS", "1")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped());
         #[cfg(windows)]
@@ -40,11 +103,30 @@ impl Worker {
         }
         let mut child = command.spawn().map_err(|err| err.to_string())?;
         let input = child.stdin.take().expect("piped stdin");
-        let output = BufReader::new(child.stdout.take().expect("piped stdout"));
+        let output = child.stdout.take().expect("piped stdout");
+        let (commands, inbox) = mpsc::sync_channel(1);
+        let (outbox, replies) = mpsc::sync_channel(1);
+        if let Err(error) = std::thread::Builder::new()
+            .name("ktf-ipc-pipe".into())
+            .spawn(move || transport(input, output, inbox, outbox))
+        {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(error.to_string());
+        }
+        let deadline = std::env::var("KTF_IPC_TIMEOUT_MS")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .unwrap_or(20_000)
+            .clamp(50, 120_000);
         let mut worker = Self {
             child,
-            input,
-            output,
+            commands,
+            replies,
+            request: Vec::new(),
+            cancel,
+            deadline: Duration::from_millis(deadline),
+            bridge: [0; 3],
             last: start.to_vec(),
             metrics: Value::Null,
         };
@@ -62,7 +144,14 @@ impl Worker {
         if xyz.len() != target.len() || xyz.iter().flatten().any(|v| !v.is_finite()) {
             return Err("IPC delivered invalid coordinates".into());
         }
-        self.last = xyz.into_iter().map(Vec3::from_array).collect();
+        let capacity = self.last.capacity();
+        self.last.clear();
+        self.last.extend(xyz.into_iter().map(Vec3::from_array));
+        reply["transport"] = json!({
+            "request_bytes":self.bridge[0], "response_bytes":self.bridge[1],
+            "tracked_capacity_growths":self.bridge[2] + usize::from(self.last.capacity() != capacity),
+            "decoded_position_bytes":std::mem::size_of_val(self.last.as_slice()),
+        });
         reply["exchange_ms"] = json!(started.elapsed().as_secs_f64() * 1000.0);
         let gap = reply["gap"]
             .as_f64()
@@ -82,29 +171,51 @@ impl Worker {
         &self.metrics
     }
 
+    pub(crate) fn process_id(&self) -> u32 {
+        self.child.id()
+    }
+
     fn exchange(&mut self, request: &Value) -> Result<Value, String> {
-        serde_json::to_writer(&mut self.input, request).map_err(|err| err.to_string())?;
-        self.input
-            .write_all(b"\n")
-            .and_then(|_| self.input.flush())
-            .map_err(|err| err.to_string())?;
-        let mut line = String::new();
+        let capacity = self.request.capacity();
+        self.request.clear();
+        serde_json::to_writer(&mut self.request, request).map_err(|err| err.to_string())?;
+        self.request.push(b'\n');
+        let bytes = self.request.len();
+        let growth = usize::from(self.request.capacity() != capacity);
+        self.commands
+            .try_send(std::mem::take(&mut self.request))
+            .map_err(|e| e.to_string())?;
+        let started = Instant::now();
         loop {
-            line.clear();
             if self
-                .output
-                .read_line(&mut line)
-                .map_err(|err| err.to_string())?
-                == 0
+                .cancel
+                .as_ref()
+                .is_some_and(|flag| flag.load(Ordering::Acquire))
             {
-                return Err("IPC worker exited".into());
+                return Err("IPC request cancelled".into());
             }
-            if let Some(payload) = line.strip_prefix("KTF_IPC ") {
-                let reply: Value = serde_json::from_str(payload).map_err(|err| err.to_string())?;
-                return match reply["error"].as_str() {
-                    Some(message) => Err(message.to_owned()),
-                    None => Ok(reply),
-                };
+            let remain = self.deadline.saturating_sub(started.elapsed());
+            if remain.is_zero() {
+                let _ = self.child.kill();
+                return Err("IPC deadline exceeded".into());
+            }
+            match self
+                .replies
+                .recv_timeout(remain.min(Duration::from_millis(40)))
+            {
+                Ok(Ok((reply, storage, response, response_growth))) => {
+                    self.request = storage;
+                    self.bridge = [bytes, response, growth + usize::from(response_growth)];
+                    return match reply["error"].as_str() {
+                        Some(message) => Err(message.to_owned()),
+                        None => Ok(reply),
+                    };
+                }
+                Ok(Err(error)) => return Err(error),
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    return Err("IPC worker stopped".into())
+                }
             }
         }
     }
