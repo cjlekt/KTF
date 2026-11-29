@@ -33,6 +33,18 @@ def process_samples(run):
         encoding="utf-8-sig").splitlines()]
 
 
+def coordinate_comparison(coords, reference):
+    points = np.memmap(coords, dtype="<f4", mode="r", shape=reference.shape)
+    frame_rms, frame_max = [], []
+    for native, python_pose in zip(points, reference):
+        distance = np.linalg.norm(native.astype(np.float64) - python_pose, axis=1)
+        frame_rms.append(float(np.sqrt(np.mean(distance*distance))))
+        frame_max.append(float(np.max(distance)))
+    worst = int(np.argmax(frame_max))
+    return {"max_coordinate_rms": max(frame_rms), "max_coordinate_offset": frame_max[worst],
+            "worst_frame": worst}
+
+
 def summarized(run, rows, reference):
     stats = [r["solver"] for r in rows]
     samples = process_samples(run)
@@ -60,13 +72,7 @@ def summarized(run, rows, reference):
     }
     coords = run / "capture" / "positions.f32"
     if reference is not None and coords.is_file():
-        points = np.memmap(coords, dtype="<f4", mode="r", shape=reference.shape)
-        frame_rms, frame_max = [], []
-        for native, python_pose in zip(points, reference):
-            d = np.linalg.norm(native.astype(np.float64) - python_pose, axis=1)
-            frame_rms.append(float(np.sqrt(np.mean(d*d))))
-            frame_max.append(float(np.max(d)))
-        metrics.update(max_coordinate_rms=max(frame_rms), max_coordinate_offset=max(frame_max))
+        metrics.update(coordinate_comparison(coords, reference))
     return metrics
 
 
@@ -87,12 +93,26 @@ def render(root, revision, encoder, strict):
     baseline = [summarized(run, rows, None) for run, rows in py]
     native = {n: [summarized(run, rows, reference) for run, rows in records]
               for n, records in configurations.items()}
+    if reference is not None:
+        for budget, records in configurations.items():
+            if len(records) < 2:
+                continue
+            paths = [run / "capture" / "positions.f32" for run, _ in records]
+            if all(path.is_file() for path in paths):
+                first = np.memmap(paths[0], dtype="<f4", mode="r", shape=reference.shape)
+                for index, path in enumerate(paths[1:], 1):
+                    native[budget][index]["repeat_vs_first"] = coordinate_comparison(path, first)
     examples = next(records for n, records in reversed(list(configurations.items())) if records)
     python_capture, native_capture = py[0][0] / "capture", examples[0][0] / "capture"
     if encoder:
         video(encoder, python_capture, root / "python.mp4", 12, "%03d-front.png")
         video(encoder, native_capture, root / "native.mp4", 12, "%03d-front.png")
     report = {"python": baseline, "native": native}
+    memory_case = runs(root / "memory-repeat")
+    if reference is not None and memory_case:
+        path = memory_case[0][0] / "capture" / "positions.f32"
+        if path.is_file():
+            report["python_repeat_vs_first"] = coordinate_comparison(path, reference)
     with (root / "comparison.json").open("x", encoding="utf-8") as output:
         json.dump(report, output, indent=2)
 
@@ -146,8 +166,6 @@ def render(root, revision, encoder, strict):
         p("Компоненты шага", "Heading2"),
         table(css, payload),
         p("Для Python время данных включает передачу и разбор JSON. Для native показано время преобразований f32↔f64. Замеры роста относятся к именованным буферам, а число внутренних выделений Eigen, Toolkit и SciPy не покрыто. Ожидание нативного бэкенда включает резерв ресурсов и вход в арену."),
-        p("Медианное время математики по бюджету, мс", "Heading2"),
-        plot([[(n, med(v, "math_ms", 0)) for n, v in native.items() if v]]),
         PageBreak(),
         p("Активность потоков и рабочий набор", "Heading1"),
     ]
@@ -161,33 +179,45 @@ def render(root, revision, encoder, strict):
     story += [
         p("Горизонтальная ось — секунды прогона. Синий — отдельный процесс Python IPC. Зелёный — общий процесс нативного IPC, интерфейса и WGPU.", "Caption"),
     ]
-    if any(r["solver"].get("memory_probe") for r in py[0][1]):
+    memory_rows = memory_case[0][1] if memory_case else py[0][1]
+    if any(r["solver"].get("memory_probe") for r in memory_rows):
         phase = {}
-        for row in py[0][1]:
+        for row in memory_rows:
             for name, values in (row["solver"].get("memory_probe") or {}).items():
                 current = phase.setdefault(name, [0, 0])
                 current[:] = [max(previous, actual) for previous, actual in zip(current, values[:2])]
         phases = {"start": "Начало шага", "before_hessian": "Перед гессианом",
                   "toolkit_hessians": "После гессианов Toolkit", "assembled_matrix": "После сборки системы",
-                  "after_cg": "После CG", "line_search": "Поиск шага", "validation": "Проверка выхода"}
+                  "after_cg": "После CG", "after_ccd": "После CCD",
+                  "line_search": "Поиск шага", "validation": "Проверка выхода"}
         story += [p("Python IPC по этапам", "Heading2"),
                   table(css, [["Фаза", "Рабочий набор, МиБ", "Private Commit, МиБ"]] +
                         [[phases[name], f"{v[0]/2**20:.1f}", f"{v[1]/2**20:.1f}"] for name, v in phase.items()]),
                   p("Это наблюдаемые максимумы на границах фаз. Привязка временного пика к конкретному аллокатору требует профиля вызовов.", "Caption")]
+        events = [(row["frame"], name, peak / 2**20) for row in memory_rows
+                  for name, peak in (row["solver"].get("memory_peaks") or [])]
+        if events:
+            result = max(enumerate(events), key=lambda item: (item[1][2], -item[0]))[1]
+            story.append(p(f"Первое наблюдение максимума рабочего набора {result[2]:.1f} МиБ за этот прогон: кадр {result[0]}, «{phases[result[1]]}»."))
     story += [
         PageBreak(),
         p("Состояния и визуальная проверка", "Heading1"),
     ]
     if offsets:
         story.append(p(f"По сохранённым f32-кадрам максимальное отличие одной вершины от Python составляет {max(offsets):.6g} единицы модели, наибольшее RMS по всей поверхности — {max(rms):.6g}."))
+    if deviations := [v["repeat_vs_first"]["max_coordinate_offset"] for rows in native.values()
+                      for v in rows if "repeat_vs_first" in v]:
+        story.append(p(f"В повторах с одинаковым бюджетом максимальное расхождение с первым нативным прогоном составляет {max(deviations):.6g} единицы модели."))
+    if repeated := report.get("python_repeat_vs_first"):
+        story.append(p(f"Два прогона Python различались максимум на {repeated['max_coordinate_offset']:.6g} единицы модели."))
     story += [
         p(f"При первом −120° отношение длин рёбер составило {baseline[0]['edge_at_120']:.4f} в Python и {first_native[0]['edge_at_120']:.4f} в выбранном нативном прогоне."),
         comparison(css, python_capture, native_capture, "025-contact.png", "XYZ 0 / −80 / −65°. Контакт.",
-                   ("Python IPC", "Нативный IPC")),
+                   ("Python IPC", "Нативный IPC"), width=210),
         comparison(css, python_capture, native_capture, "036-fold.png", "XYZ 0 / −80 / −120°. Сжатие.",
-                   ("Python IPC", "Нативный IPC")),
+                   ("Python IPC", "Нативный IPC"), width=210),
         comparison(css, python_capture, native_capture, "036-grid.png", "XYZ 0 / −80 / −120°. Сетка.",
-                   ("Python IPC", "Нативный IPC")),
+                   ("Python IPC", "Нативный IPC"), width=210),
         PageBreak(), p("Проверки и пределы измерений", "Heading1")
     ]
     for line in (root / "verification.txt").read_text(encoding="utf-8-sig").splitlines():

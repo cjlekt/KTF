@@ -93,7 +93,7 @@ class Tissue:
 
     def advance(self, target):
         started = perf_counter()
-        mark, memory = memory_marks()
+        mark, memory, memory_peaks = memory_marks()
         if mark:
             mark("start")
         support = np.asarray(target, dtype=float)
@@ -181,6 +181,8 @@ class Tissue:
             alpha = ipc.compute_collision_free_stepsize(
                 self.mesh, x[self.used], (x + direction)[self.used], broad_phase=self.broad)
             profile["ccd"] += perf_counter() - clock
+            if mark:
+                mark("after_ccd")
             clock = perf_counter()
             for _ in range(12):
                 if alpha < 1e-10:
@@ -226,6 +228,7 @@ class Tissue:
                 "volume_output": self.volume.measure(x, anchors) if self.volume is not None else None,
                 "target_rms": float(np.sqrt(np.mean(np.sum((x-support)**2, axis=1)))),
                 "memory_probe": memory,
+                "memory_peaks": memory_peaks,
                 "ms": (perf_counter() - started) * 1000}
 
 

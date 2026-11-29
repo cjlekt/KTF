@@ -4,7 +4,7 @@
 def memory_marks():
     import os
     if os.name != "nt" or os.environ.get("KTF_IPC_MEMORY_PROBE") != "1":
-        return None, None
+        return None, None, None
 
     import ctypes as c
     from ctypes import wintypes
@@ -25,6 +25,7 @@ def memory_marks():
     counters = Counters()
     counters.cb = c.sizeof(counters)
     data = {}
+    high_water_marks = []
 
     def mark(stage):
         if query(process, c.byref(counters), counters.cb):
@@ -32,5 +33,7 @@ def memory_marks():
             peak[0] = max(peak[0], counters.working_set)
             peak[1] = max(peak[1], counters.private_commit)
             peak[2] = max(peak[2], counters.peak_working_set)
+            if not high_water_marks or high_water_marks[-1][1] < counters.peak_working_set:
+                high_water_marks.append([stage, counters.peak_working_set])
 
-    return mark, data
+    return mark, data, high_water_marks

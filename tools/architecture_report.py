@@ -164,11 +164,11 @@ def memory_curve(path):
     return [((time - start).total_seconds(), memory) for time, memory in rows]
 
 
-def comparison(css, baseline, replay, name, caption, labels=("Архив KTF-027", "Контрольный повтор")):
+def comparison(css, baseline, replay, name, caption, labels=("Архив KTF-027", "Контрольный повтор"), width=239):
     def photo(folder):
         path = folder / name
         w, h = ImageReader(str(path)).getSize()
-        return Image(str(path), width=239, height=239*h/w)
+        return Image(str(path), width=width, height=width*h/w)
 
     result = LongTable([
         [paragraph(css, label, "HeaderCell") for label in labels],
