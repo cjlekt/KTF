@@ -47,6 +47,47 @@ def analyze(capture, control):
     }
 
 
+def arc_section(root, control, css):
+    archive_path = root / "authored-arc-metrics.json"
+    if not archive_path.is_file():
+        return []
+    dqs = next(r for r in json.loads((control.parent / "control-metrics.json").read_text(encoding="utf-8"))
+               if r["capture"] == "dqs")
+    candidate = json.loads(archive_path.read_text(encoding="utf-8"))[0]
+    reference, trial = dqs["frames"], candidate["frames"]
+    if [r["pose"] for r in reference] != [r["pose"] for r in trial]:
+        raise ValueError("Authored-arc commands differ from the reference")
+    capture = root / "authored-arc"
+    if (capture / "views.jsonl").read_bytes() != (control / "views.jsonl").read_bytes():
+        raise ValueError("Authored-arc cameras differ from the reference")
+    vertices = candidate["vertices"]
+    points = np.memmap(capture / "positions.f32", dtype="<f4", mode="r").reshape(82, vertices, 3)
+    direct = np.fromfile(root / "authored-arc-spot/positions.f32", dtype="<f4").reshape(vertices, 3)
+    if not np.array_equal(points[34], direct):
+        raise ValueError("Direct pose at 180 degrees differs from the sequential result")
+    move = lambda a, b: float(np.linalg.norm(points[a] - points[b], axis=1).max())
+    diagnoses = read_jsonl(capture / "skeleton-diagnostics.jsonl")
+    max_guard = max(r["rig"]["dqs"]["authored_cancellation_band_vertices"] for r in diagnoses)
+    rows = [["Поза", "Пересечений · DQS / опыт", "Макс. ребро · DQS / опыт"]]
+    for index, label in [(34, "Y=180°"), (35, "Y=181°"), (38, "Y=360°"), (78, "Z=−60°"), (80, "Z=−120°")]:
+        a, b = reference[index], trial[index]
+        rows.append([label, f"{a['proper']} / {b['proper']}", f"{a['edge_max']:.2f}× / {b['edge_max']:.2f}×"])
+    return [
+        PageBreak(), paragraph(css, "G4.6 · проверка заданной дуги DQS", "Heading1"),
+        paragraph(css, "Кватернионы палитры согласуются по иерархии с поворотом ручной команды. "
+                  "Около полного оборота защита вырожденной смеси возвращает результат к LBS."),
+        table(css, rows),
+        paragraph(css, f"Сдвиг между Y=180° и Y=181° в опыте составил {move(34, 35):.4f} "
+                  f"единицы модели, между Y=+180° и −180° — {move(34, 47):.4f}. "
+                  f"Защита от вырождения затронула до {max_guard} вершин. Прямая команда Y=180° "
+                  "и последовательный проход до неё дали одинаковые координаты."),
+        plot([[(i, r["proper"]) for i, r in enumerate(run)] for run in (reference, trial)]),
+        paragraph(css, "Полная сетка, 82 позиции. Синий — исходный DQS, зелёный — заданная дуга.", "Caption"),
+        comparison(css, control, capture, "034-front.png", "Одинаковая команда Y=180°.",
+                   ("Штатный DQS", "Экспериментальная ветвь"), 237),
+    ]
+
+
 def build(root, control, revision):
     capture = root / "supports"
     records, bones, data = analyze(capture, control)
@@ -81,7 +122,7 @@ def build(root, control, revision):
 
     story = [
         p("KAF · Anatomical Skeleton Core", "Title"),
-        p(f"ПРОМЕЖУТОЧНЫЙ ОТЧЁТ / G4.4–G4.5 / {revision} / контроль 9f3168e", "Caption"),
+        p(f"ПРОМЕЖУТОЧНЫЙ ОТЧЁТ / G4.4–G4.6 / {revision} / контроль 9f3168e", "Caption"),
         p("Диагностика и полигональные опоры проверены в работающем просмотрщике. "
           "До включения IPC в каждом из 82 кадров все 22 954 позиции совпали побитово с G4.3. "
           "Возврат к исходной позе воспроизведён."),
@@ -114,6 +155,7 @@ def build(root, control, revision):
         path = capture / f"{index:03d}-support-rear.png"
         width, height = ImageReader(str(path)).getSize()
         story.extend([Image(str(path), width=392, height=392 * height / width), p(label, "Caption")])
+    story += arc_section(root, control, css)
     story += [PageBreak(), p("Проверки и границы этапа", "Heading1")]
     story.extend(p(line) for line in (root / "verification.txt").read_text(encoding="utf-8-sig").splitlines() if line.strip())
     SimpleDocTemplate(str(root / "KTF-v2-G4-Anatomical-Skeleton-Core.pdf"), pagesize=A4,

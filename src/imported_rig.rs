@@ -100,6 +100,7 @@ struct Node {
 struct JointTransform {
     matrix: Mat4,
     dual: Option<(Quat, Quat, f32)>,
+    follows_authored_arc: bool,
 }
 
 impl JointTransform {
@@ -124,7 +125,17 @@ impl JointTransform {
         } else {
             None
         };
-        Self { matrix, dual }
+        Self { matrix, dual, follows_authored_arc: false }
+    }
+
+    fn follow_authored_arc(&mut self, rotation: Quat) {
+        if let Some((real, dual, _)) = &mut self.dual {
+            if real.dot(rotation) < 0. {
+                *real = -*real;
+                *dual = -*dual;
+            }
+            self.follows_authored_arc = true;
+        }
     }
 }
 
@@ -152,13 +163,10 @@ fn blend_skin(
             sum + palette[joint].matrix * weight_of_joint(override_pair, joint, weight)
         })
     };
-    if preserve_volume {
+    if let Some(&(joint, _)) = weights.iter().max_by(|a, b| a.1.total_cmp(&b.1)).filter(|_| preserve_volume) {
         // Align quaternion hemispheres before averaging rotations and their dual parts.
-        let anchor = weights
-            .iter()
-            .max_by(|a, b| a.1.total_cmp(&b.1))
-            .and_then(|&(joint, _)| palette[joint].dual.map(|(rotation, _, _)| rotation));
-        if let Some(anchor) = anchor {
+        let follows_authored_arc = palette[joint].follows_authored_arc;
+        if let Some((anchor, _, _)) = palette[joint].dual {
             let mut real = Quat::from_array([0.0; 4]);
             let mut dual = real;
             let mut scale = 0.0;
@@ -174,7 +182,7 @@ fn blend_skin(
                 if continuous_half_turn {
                     agreement = agreement.min(dot.abs());
                 }
-                let signed = if dot < 0.0 { -weight } else { weight };
+                let signed = if !follows_authored_arc && dot < 0.0 { -weight } else { weight };
                 real = real + r * signed;
                 dual = dual + d * signed;
                 scale += s * weight;
@@ -188,7 +196,14 @@ fn blend_skin(
                     rotation,
                     translation,
                 );
-                if continuous_half_turn && agreement < 0.16 {
+                if follows_authored_arc && length < 0.22 {
+                    // KTF-RISK KTF-042: an authored full turn can cancel the
+                    // real part. Shift the fallback to the cancellation region.
+                    let t = ((length - 0.06) / 0.16).clamp(0., 1.);
+                    let dq = t * t * (3. - 2. * t);
+                    return linear() * (1. - dq) + transform * dq;
+                }
+                if !follows_authored_arc && continuous_half_turn && agreement < 0.16 {
                     // KTF-BUG KTF-038: the two shortest DQS arcs disagree near
                     // a relative half-turn. Blend toward the common LBS limit
                     // around the cut. This can shrink the joint under stress.
@@ -214,6 +229,34 @@ fn weight_of_joint(pair: Option<([usize; 2], [f32; 2])>, joint: usize, base: f32
 struct Skin {
     joints: Vec<usize>,
     inverse_bind: Vec<Mat4>,
+}
+
+struct AuthoredArcs {
+    frames: Vec<Quat>,
+    bind_rotations: Vec<Vec<Option<Quat>>>,
+}
+
+impl AuthoredArcs {
+    fn new(nodes: &[Node], order: &[usize], skins: &[Skin]) -> Self {
+        let mut frames = vec![Quat::IDENTITY; nodes.len()];
+        let mut worlds = vec![Mat4::IDENTITY; nodes.len()];
+        for &id in order {
+            let node = &nodes[id];
+            let parent = node.parent;
+            frames[id] = parent.map_or(Quat::IDENTITY, |p| frames[p]) * node.rest.rotation.normalize();
+            worlds[id] = parent.map_or(Mat4::IDENTITY, |p| worlds[p]) * node.rest.matrix();
+        }
+        let bind_rotations = skins.iter().map(|skin| {
+            let mut reference = None;
+            skin.joints.iter().zip(&skin.inverse_bind).map(|(&joint, &inverse)| {
+                let (q, _, _) = JointTransform::new(worlds[joint] * inverse).dual?;
+                let anchor = *reference.get_or_insert(q);
+                let q = if q.dot(anchor) < 0. { -q } else { q };
+                Some(frames[joint].normalize().conjugate() * q)
+            }).collect()
+        }).collect();
+        Self { frames, bind_rotations }
+    }
 }
 
 struct Vertex {
@@ -501,6 +544,7 @@ pub struct ImportedRig {
     weights: Vec<Vec<f32>>,
     pose_scratch: Vec<f32>,
     palettes: Vec<Vec<JointTransform>>,
+    authored_arcs: Option<AuthoredArcs>,
     shoulder_weights_ms: Option<f64>,
     shoulder_motion: Vec<ShoulderMotion>,
     directional_pairs: Vec<DirectionalPair>,
@@ -1002,6 +1046,8 @@ impl ImportedRig {
             .iter()
             .map(|skin| vec![JointTransform::new(Mat4::IDENTITY); skin.joints.len()])
             .collect();
+        let authored_arcs = std::env::var("KAF_AUTHORED_DQS_ARC").is_ok_and(|value| value == "1")
+            .then(|| AuthoredArcs::new(&nodes, &order, &skins));
         let mut rig = Self {
             name,
             joint_ids,
@@ -1019,6 +1065,7 @@ impl ImportedRig {
             weights,
             pose_scratch: Vec::new(),
             palettes,
+            authored_arcs,
             shoulder_weights_ms: None,
             shoulder_motion: Vec::new(),
             directional_pairs: Vec::new(),
@@ -1449,6 +1496,7 @@ impl ImportedRig {
         let mut suspect = 0;
         let mut invalid_rigid = 0;
         let mut degenerate_blend = 0;
+        let mut authored_cancellation_band = 0;
         let mut nearest: f32 = 1.;
         let mut witness = None;
         if self.preserve_volume {
@@ -1475,7 +1523,8 @@ impl ImportedRig {
                         let Some((q, _, _)) = palette[slot].dual else { rigid = false; break; };
                         let dot = q.dot(anchor);
                         let weight = weight_of_joint(pair, slot, weight);
-                        aligned = aligned + q * (if dot < 0. { -weight } else { weight });
+                        let flip = !palette[anchor_slot].follows_authored_arc && dot < 0.;
+                        aligned = aligned + q * (if flip { -weight } else { weight });
                         local_min = local_min.min(dot.abs());
                         if dot.abs() < nearest {
                             nearest = dot.abs();
@@ -1485,7 +1534,10 @@ impl ImportedRig {
                     }
                     invalid_rigid += usize::from(!rigid);
                     suspect += usize::from(rigid && local_min < 0.015);
-                    degenerate_blend += usize::from(rigid && aligned.length() <= 1e-6);
+                    let norm = aligned.length();
+                    degenerate_blend += usize::from(rigid && norm <= 1e-6);
+                    authored_cancellation_band += usize::from(
+                        rigid && palette[anchor_slot].follows_authored_arc && norm < 0.22);
                 }
             }
         }
@@ -1494,6 +1546,8 @@ impl ImportedRig {
             "vertices_near_relative_half_turn": suspect, "abs_anchor_dot_min": nearest,
             "witness_vertex_and_joints": witness, "warning_threshold": 0.015,
             "experimental_half_turn_blend": self.continuous_half_turn,
+            "authored_arc_enabled": self.authored_arcs.is_some(),
+            "authored_cancellation_band_vertices": authored_cancellation_band,
             "source": [file!(), "ImportedRig::posed_joint_diagnostics", &line!().to_string()]}})
     }
 
@@ -2449,6 +2503,8 @@ impl ImportedRig {
             }
         }
         self.pose_rotations.resize(self.nodes.len(), Quat::IDENTITY);
+        let mut authored_arcs = self.authored_arcs.as_mut()
+            .filter(|_| clip.is_none() && motion.is_none() && self.preserve_volume);
         for &id in &self.order {
             let mut local = self.local[id];
             if let Some(euler) = offsets.get(id) {
@@ -2459,16 +2515,25 @@ impl ImportedRig {
                 .parent
                 .map_or(Mat4::IDENTITY, |id| self.worlds[id]);
             self.pose_rotations[id] = local.rotation.normalize();
+            if let Some(arcs) = &mut authored_arcs {
+                let parent = self.nodes[id].parent.map_or(Quat::IDENTITY, |id| arcs.frames[id]);
+                arcs.frames[id] = (parent * self.pose_rotations[id]).normalize();
+            }
             self.worlds[id] = parent * local.matrix();
             if let Some((_, dy)) = drivers.iter().find(|(j, _)| *j == id) {
                 self.worlds[id].w_axis.y += dy * self.world_units_per_ktf_unit;
             }
         }
-        for (skin, palette) in self.skins.iter().zip(&mut self.palettes) {
-            for ((&joint, &inverse), target) in
-                skin.joints.iter().zip(&skin.inverse_bind).zip(palette)
+        for (skin_id, (skin, palette)) in self.skins.iter().zip(&mut self.palettes).enumerate() {
+            for (slot, ((&joint, &inverse), target)) in
+                skin.joints.iter().zip(&skin.inverse_bind).zip(palette).enumerate()
             {
                 *target = JointTransform::new(self.worlds[joint] * inverse);
+                if let Some(arcs) = authored_arcs.as_deref() {
+                    if let Some(bind) = arcs.bind_rotations[skin_id][slot] {
+                        target.follow_authored_arc(arcs.frames[joint] * bind);
+                    }
+                }
             }
         }
         for channel in &mut self.shoulder_motion {
@@ -2575,6 +2640,24 @@ fn directional_weights_preserve_the_pair_and_use_quaternion_sign_invariant_chann
     assert!(measure(Quat::from_rotation_x(1.), Vec3::ZERO)[1] > 0.9 - 0.1);
     assert!(measure(Quat::IDENTITY, Vec3::Y)[2] > 0.95);
     assert!(measure(Quat::IDENTITY, Vec3::X)[3] > 0.95);
+}
+
+#[cfg(test)]
+#[test]
+fn authored_arc_is_continuous_through_half_turn_and_guards_cancellation() {
+    let posed = |angle: f32| {
+        let q = Quat::from_rotation_y(angle.to_radians());
+        let mut palette = [JointTransform::new(Mat4::IDENTITY), JointTransform::new(Mat4::from_quat(q))];
+        palette[0].follow_authored_arc(Quat::IDENTITY);
+        palette[1].follow_authored_arc(q);
+        blend_skin(&palette, &[(0, 0.5), (1, 0.5)], true, None, false)
+            .transform_point3(Vec3::X)
+    };
+    assert!(posed(179.).distance(posed(181.)) < 0.020);
+    assert!(posed(179.).length() > 0.999);
+    assert!(posed(359.).distance(posed(361.)) < 0.020);
+    assert!(posed(360.).distance(Vec3::X) < 1e-6);
+    assert!(posed(179.).distance(posed(-181.)) > 1.9);
 }
 
 #[cfg(test)]
