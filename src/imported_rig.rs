@@ -1373,6 +1373,80 @@ impl ImportedRig {
         ]
     }
 
+    pub(crate) fn posed_joint_diagnostics(&self) -> serde_json::Value {
+        use serde_json::json;
+        let joints: Vec<_> = self.joint_ids.iter().map(|&id| {
+            let node = &self.nodes[id];
+            let parent = node.parent.map_or(Mat4::IDENTITY, |p| self.worlds[p]);
+            let posed_local = Transform { rotation: self.pose_rotations[id], ..self.local[id] };
+            let expected = parent * posed_local.matrix();
+            let hierarchy_residual = (self.worlds[id] - expected)
+                .to_cols_array().into_iter().map(f32::abs).fold(0., f32::max);
+            let axes = self.joint_axes(id).map(|p| p.to_array());
+            let axial = (|| {
+                let child = self.joint_ids.iter().copied().find(|&other| {
+                    self.nodes[other].parent == Some(id) && self.nodes[other].rest.translation.length_squared() > 1e-10
+                })?;
+                let axis = self.nodes[child].rest.translation.normalize();
+                let relative = node.rest.rotation.conjugate() * self.pose_rotations[id];
+                Some(2. * relative.xyz().dot(axis).abs().atan2(relative.w.abs()))
+            })();
+            json!({"id": id, "parent": node.parent, "label": node.name, "axes": axes,
+                "rotation": self.pose_rotations[id].to_array(), "hierarchy_residual": hierarchy_residual,
+                "axial_rotation_proxy_rad": axial})
+        }).collect();
+
+        let mut suspect = 0;
+        let mut invalid_rigid = 0;
+        let mut degenerate_blend = 0;
+        let mut nearest: f32 = 1.;
+        let mut witness = None;
+        if self.preserve_volume {
+            let mut index = 0;
+            for mesh in &self.meshes {
+                for vertex in &mesh.vertices {
+                    let vertex_index = index;
+                    index += 1;
+                    let Some(skin_id) = mesh.skin else { continue; };
+                    let weights = vertex.skin_weights();
+                    if weights.len() < 2 { continue; }
+                    let palette = &self.palettes[skin_id];
+                    let pair = self.directional_pair(vertex)
+                        .map(|p| (p.slots, p.weights(self.shoulder_motion[p.driver].mix)));
+                    let anchor_slot = weights.iter().max_by(|a, b| a.1.total_cmp(&b.1)).unwrap().0;
+                    let Some((anchor, _, _)) = palette[anchor_slot].dual else {
+                        invalid_rigid += 1;
+                        continue;
+                    };
+                    let mut local_min: f32 = 1.;
+                    let mut aligned = Quat::from_array([0.; 4]);
+                    let mut rigid = true;
+                    for &(slot, weight) in weights {
+                        let Some((q, _, _)) = palette[slot].dual else { rigid = false; break; };
+                        let dot = q.dot(anchor);
+                        let weight = weight_of_joint(pair, slot, weight);
+                        aligned = aligned + q * (if dot < 0. { -weight } else { weight });
+                        local_min = local_min.min(dot.abs());
+                        if dot.abs() < nearest {
+                            nearest = dot.abs();
+                            let ids = &self.skins[skin_id].joints;
+                            witness = Some((vertex_index, ids[anchor_slot], ids[slot]));
+                        }
+                    }
+                    invalid_rigid += usize::from(!rigid);
+                    suspect += usize::from(rigid && local_min < 0.015);
+                    degenerate_blend += usize::from(rigid && aligned.length() <= 1e-6);
+                }
+            }
+        }
+        json!({"joints": joints, "dqs": {"active": self.preserve_volume,
+            "nonrigid_fallback_vertices": invalid_rigid, "degenerate_blend_vertices": degenerate_blend,
+            "vertices_near_relative_half_turn": suspect, "abs_anchor_dot_min": nearest,
+            "witness_vertex_and_joints": witness, "warning_threshold": 0.015,
+            "experimental_half_turn_blend": self.continuous_half_turn,
+            "source": [file!(), "ImportedRig::posed_joint_diagnostics", &line!().to_string()]}})
+    }
+
     pub(crate) fn skinning_audit(&self) -> serde_json::Value {
         use serde_json::json;
         let mut joint_bind = vec![Mat4::IDENTITY; self.nodes.len()];

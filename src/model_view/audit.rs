@@ -19,6 +19,7 @@ struct Audit {
     bimanual: bool,
     axis_sweep: bool,
     skinned: Vec<Vec3>,
+    diagnostics: Option<(crate::skeleton_diagnostics::SurfaceDiagnostics, std::io::BufWriter<fs::File>)>,
     close_during: Option<usize>,
     poses: Vec<(String, Vec3)>,
     pose_index: usize,
@@ -152,6 +153,15 @@ impl Audit {
             model.skinning_only(!self.axis_sweep, &mut self.skinned);
             let ms = clock.elapsed().as_secs_f64() * 1000.;
             let axes = model.rig.joint_axes(shoulder).map(|p| p.to_array());
+            if let Some((probe, stream)) = &mut self.diagnostics {
+                let started = Instant::now();
+                let surface = probe.measure(self.pose_index, &self.skinned);
+                let rig = model.rig.posed_joint_diagnostics();
+                let record = json!({"schema": 1, "frame": self.pose_index, "pose": pose.to_array(),
+                    "surface": surface, "rig": rig, "analysis_ms": started.elapsed().as_secs_f64() * 1000.});
+                writeln!(stream, "{record}").map_err(|e| e.to_string())?;
+                stream.flush().map_err(|e| e.to_string())?;
+            }
             model.update_pose_mesh(&self.skinned, false);
             if let Some(file) = &mut self.coordinates {
                 file.write_all(bytemuck::cast_slice(&self.skinned))
@@ -485,6 +495,7 @@ pub(crate) fn run(
     let activity = capture_stages || std::env::var_os("KTF_AUDIT_ACTIVITY").is_some();
     let bimanual = std::env::var_os("KTF_AUDIT_BIMANUAL").is_some();
     let axis_sweep = skinning_only && std::env::var_os("KTF_AUDIT_AXIS_SWEEP").is_some();
+    let diagnostic_capture = skinning_only && std::env::var_os("KAF_SKELETON_DIAGNOSTICS").is_some();
     let mut audit_poses = if axis_sweep { axis_poses() } else { poses() };
     if let Ok(value) = std::env::var("KTF_AUDIT_SINGLE_POSE") {
         let index = value.parse::<usize>()?;
@@ -613,6 +624,12 @@ pub(crate) fn run(
             } else {
                 None
             };
+            let diagnostics = if diagnostic_capture {
+                let model = viewer.model.as_ref().ok_or_else(|| viewer.error.clone())?;
+                Some((crate::skeleton_diagnostics::SurfaceDiagnostics::new(
+                    &model.surface, model.rig.dominant_joint_labels()),
+                    std::io::BufWriter::new(fs::File::create(output.join("skeleton-diagnostics.jsonl"))?)))
+            } else { None };
             Ok(Box::new(Audit {
                 viewer,
                 output,
@@ -625,6 +642,7 @@ pub(crate) fn run(
                 bimanual,
                 axis_sweep,
                 skinned: Vec::new(),
+                diagnostics,
                 close_during,
                 poses: audit_poses,
                 pose_index: 0,

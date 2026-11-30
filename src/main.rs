@@ -16,6 +16,7 @@ mod render;
 mod rig;
 mod sculpt;
 mod skin_optics;
+mod skeleton_diagnostics;
 mod strain;
 mod tissue_solver;
 mod video_study;
