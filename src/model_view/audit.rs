@@ -13,6 +13,9 @@ struct Audit {
     log: fs::File,
     views: fs::File,
     coordinates: Option<fs::File>,
+    activity: Option<fs::File>,
+    right_arm_pose: Option<Vec3>,
+    bimanual: bool,
     poses: Vec<(String, Vec3)>,
     pose_index: usize,
     warm_done: bool,
@@ -105,6 +108,12 @@ impl Audit {
         let shoulder = model.arms[0].ok_or("Left shoulder missing")?;
         model.joint = Some(shoulder);
         model.offsets[shoulder] = pose;
+        if self.bimanual {
+            let right = model.arms[2].ok_or("Right shoulder missing")?;
+            let right_pose = Vec3::new(0., -0.5 * pose.y, -0.45 * pose.z);
+            model.offsets[right] = right_pose;
+            self.right_arm_pose = Some(right_pose);
+        }
 
         let frame = if asynchronous {
             if !self.waiting {
@@ -160,6 +169,10 @@ impl Audit {
                 file.write_all(bytemuck::cast_slice(positions))
                     .map_err(|e| e.to_string())?;
             }
+            if let Some(file) = &mut self.activity {
+                file.write_all(bytemuck::cast_slice(&support))
+                    .map_err(|e| e.to_string())?;
+            }
             self.write_pose(
                 &stage,
                 pose,
@@ -176,6 +189,10 @@ impl Audit {
         let values = Self::pose_metrics(model, support, positions);
         if let Some(file) = &mut self.coordinates {
             file.write_all(bytemuck::cast_slice(positions))
+                .map_err(|e| e.to_string())?;
+        }
+        if let Some(file) = &mut self.activity {
+            file.write_all(bytemuck::cast_slice(support))
                 .map_err(|e| e.to_string())?;
         }
         let publishing = Instant::now();
@@ -215,6 +232,9 @@ impl Audit {
         metrics["frame"] = json!(self.pose_index);
         metrics["stage"] = json!(stage);
         metrics["pose"] = json!(pose.to_array());
+        if let Some(right_pose) = self.right_arm_pose {
+            metrics["right_pose"] = json!(right_pose.to_array());
+        }
         metrics["ms"] = json!(ms);
         metrics["solver"] = solver;
         metrics["revision"] = revision;
@@ -349,7 +369,9 @@ pub(crate) fn run(model: PathBuf, output: PathBuf) -> Result<(), Box<dyn std::er
     fs::create_dir(&output)?;
     let log = fs::File::create(output.join("metrics.jsonl"))?;
     let views = fs::File::create(output.join("views.jsonl"))?;
-    let coordinates = if std::env::var_os("KTF_AUDIT_COORDS").is_some() {
+    let activity = std::env::var_os("KTF_AUDIT_ACTIVITY").is_some();
+    let bimanual = std::env::var_os("KTF_AUDIT_BIMANUAL").is_some();
+    let coordinates = if activity || std::env::var_os("KTF_AUDIT_COORDS").is_some() {
         Some(fs::File::create(output.join("positions.f32"))?)
     } else {
         None
@@ -368,12 +390,45 @@ pub(crate) fn run(model: PathBuf, output: PathBuf) -> Result<(), Box<dyn std::er
         Box::new(move |cc| {
             let mut viewer = Viewer::new(cc, &model);
             viewer.audit_drives_core = true;
+            let activity = if activity {
+                let model = viewer.model.as_ref().ok_or_else(|| viewer.error.clone())?;
+                fs::write(
+                    output.join("rest.f32"),
+                    bytemuck::cast_slice(&model.surface.rest),
+                )?;
+                let edges: Vec<_> = model
+                    .surface
+                    .faces()
+                    .flat_map(|face| {
+                        face.iter()
+                            .zip(face.iter().cycle().skip(1))
+                            .map(|(&a, &b)| [a as u32, b as u32])
+                    })
+                    .collect();
+                fs::write(output.join("edges.u32"), bytemuck::cast_slice(&edges))?;
+                let contact_edges: Vec<_> = model
+                    .leg_contact
+                    .contact_edges
+                    .iter()
+                    .map(|&[a, b]| [a as u32, b as u32])
+                    .collect();
+                fs::write(
+                    output.join("contact-edges.u32"),
+                    bytemuck::cast_slice(&contact_edges),
+                )?;
+                Some(fs::File::create(output.join("support.f32"))?)
+            } else {
+                None
+            };
             Ok(Box::new(Audit {
                 viewer,
                 output,
                 log,
                 views,
                 coordinates,
+                activity,
+                right_arm_pose: None,
+                bimanual,
                 poses: poses(),
                 pose_index: 0,
                 warm_done: false,

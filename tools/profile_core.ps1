@@ -48,6 +48,16 @@ foreach ($run in 1..$Repeats) {
                 working_set = $process.WorkingSet64
             } | ConvertTo-Json -Compress | Add-Content -LiteralPath "$folder/thread-samples.jsonl"
         }
+        if ($env:KTF_AUDIT_GPU) {
+            $filter = "Name LIKE 'pid_$($viewer.Id)_%'"
+            $engines = @(Get-CimInstance Win32_PerfFormattedData_GPUPerformanceCounters_GPUEngine -Filter $filter)
+            $memory = @(Get-CimInstance Win32_PerfFormattedData_GPUPerformanceCounters_GPUProcessMemory -Filter $filter)
+            [ordered]@{
+                elapsed_ms = $clock.Elapsed.TotalMilliseconds
+                engines = @($engines | Select-Object Name, UtilizationPercentage)
+                memory = @($memory | Select-Object Name, DedicatedUsage, SharedUsage)
+            } | ConvertTo-Json -Depth 4 -Compress | Add-Content -LiteralPath "$folder/gpu-samples.jsonl"
+        }
         Start-Sleep -Seconds 3
     }
     if (!$viewer.HasExited) {
