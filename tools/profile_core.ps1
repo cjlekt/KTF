@@ -62,11 +62,18 @@ foreach ($run in 1..$Repeats) {
     }
     if (!$viewer.HasExited) {
         $viewer.Kill()
+        @{ timed_out = $true } | ConvertTo-Json -Compress | Set-Content -LiteralPath "$folder/completion.json"
         throw "Viewer timed out. Logs: $folder"
     }
     $viewer.WaitForExit()
+    $metrics = Join-Path $folder 'capture/metrics.jsonl'
+    $count = if (Test-Path -LiteralPath $metrics) { @(Get-Content -LiteralPath $metrics).Count } else { 0 }
+    @{
+        timed_out = $false
+        exit_code = $viewer.ExitCode
+        frames = $count
+    } | ConvertTo-Json -Compress | Set-Content -LiteralPath "$folder/completion.json"
     if ($viewer.ExitCode -ne 0) { throw "Viewer returned $($viewer.ExitCode). Logs: $folder" }
-    $count = @(Get-Content -LiteralPath "$folder/capture/metrics.jsonl").Count
     if ($count -ne 144) { throw "Expected 144 frames, got $count. Logs: $folder" }
     Write-Output "$folder ($count poses)"
 }

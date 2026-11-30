@@ -119,11 +119,23 @@ def read_gpu(path):
     ]
 
 
+def verified_runs(folder):
+    accepted = []
+    for run, frames in runs(folder):
+        status_file = run / "completion.json"
+        if status_file.is_file():
+            status = json.loads(status_file.read_text(encoding="utf-8-sig"))
+            if status.get("exit_code") != 0 or status.get("frames") != len(frames):
+                continue
+        accepted.append((run, frames))
+    return accepted
+
+
 def collect(root, archive, partial):
     groups, stats = {}, {}
     reference_poses = None
     for budget in BUDGETS:
-        control = runs(root / "control" / f"threads-{budget:02d}")
+        control = verified_runs(root / "control" / f"threads-{budget:02d}")
         if len(control) != 3:
             control = runs(root / "reference-f" / f"threads-{budget:02d}")
         if len(control) != 3:
@@ -140,7 +152,11 @@ def collect(root, archive, partial):
         reference = np.memmap(ref_run / "capture/positions.f32", mode="r", dtype="<f4",
                               shape=(144, ref_rows[0]["vertices"], 3))
         for mode in MODES:
-            records = control if mode == "control" else runs(root / mode / f"threads-{budget:02d}")
+            records = control if mode == "control" else verified_runs(root / mode / f"threads-{budget:02d}")
+            if mode == "swept" and len(records) != 3:
+                retry = verified_runs(root / "swept-retry" / f"threads-{budget:02d}")
+                if retry:
+                    records = retry
             if not partial and (mode not in ("temporal", "stream") or budget == 12) and len(records) != 3:
                 raise ValueError(f"Missing repeats: {mode} / {budget}")
             if not records:
