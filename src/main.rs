@@ -51,14 +51,14 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         }
         return app::audit::run(model.into(), output.into());
     }
-    if args.next_if(|arg| arg == "--ipc-audit").is_some() {
-        let usage = "Usage: ktf --ipc-audit MODEL OUTPUT_DIRECTORY";
+    if let Some(mode) = args.next_if(|arg| arg == "--ipc-audit" || arg == "--skinning-audit") {
+        let usage = "Usage: ktf (--ipc-audit | --skinning-audit) MODEL OUTPUT_DIRECTORY";
         let model = args.next().ok_or(usage)?;
         let output = args.next().ok_or(usage)?;
         if args.next().is_some() {
             return Err(usage.into());
         }
-        return model_view::audit::run(model.into(), output.into());
+        return model_view::audit::run(model.into(), output.into(), mode == "--skinning-audit");
     }
     if args.next_if(|arg| arg == "--physics-probe").is_some() {
         if args.next().is_some() {

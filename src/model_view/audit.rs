@@ -17,6 +17,8 @@ struct Audit {
     stages: Option<StageCapture>,
     right_arm_pose: Option<Vec3>,
     bimanual: bool,
+    axis_sweep: bool,
+    skinned: Vec<Vec3>,
     close_during: Option<usize>,
     poses: Vec<(String, Vec3)>,
     pose_index: usize,
@@ -71,6 +73,29 @@ fn poses() -> Vec<(String, Vec3)> {
     frames
 }
 
+fn axis_poses() -> Vec<(String, Vec3)> {
+    let angles = [
+        0., 15., 30., 45., 60., 90., 120., 179., 180., 181., 240., 300., 360.,
+    ];
+    let mut poses = Vec::new();
+    for (axis, name) in [(Vec3::X, "X"), (Vec3::Y, "Y"), (Vec3::Z, "Z")] {
+        for direction in [1., -1.] {
+            poses.extend(
+                angles
+                    .iter()
+                    .map(|angle| (name.into(), axis * (*angle * direction))),
+            );
+        }
+    }
+    poses.extend([
+        ("KTF-001".into(), Vec3::new(0., -80., -60.)),
+        ("KTF-001".into(), Vec3::new(0., -80., -65.)),
+        ("KTF-001".into(), Vec3::new(0., -80., -120.)),
+        ("Возврат".into(), Vec3::ZERO),
+    ]);
+    poses
+}
+
 fn edges(body: &BodyContact, surface: &Surface, points: &[Vec3]) -> [f32; 3] {
     let mut values = Vec::new();
     for &[a, b] in &body.contact_edges {
@@ -121,6 +146,28 @@ impl Audit {
             let right_pose = Vec3::new(0., -0.5 * pose.y, -0.45 * pose.z);
             model.offsets[right] = right_pose;
             self.right_arm_pose = Some(right_pose);
+        }
+        if self.viewer.skinning_audit {
+            let clock = Instant::now();
+            model.skinning_only(!self.axis_sweep, &mut self.skinned);
+            let ms = clock.elapsed().as_secs_f64() * 1000.;
+            let axes = model.rig.joint_axes(shoulder).map(|p| p.to_array());
+            model.update_pose_mesh(&self.skinned, false);
+            if let Some(file) = &mut self.coordinates {
+                file.write_all(bytemuck::cast_slice(&self.skinned))
+                    .map_err(|e| e.to_string())?;
+            }
+            let upload = render::upload(&self.viewer.renderer, &model.mesh.vertices, false);
+            self.write_pose(
+                &stage,
+                pose,
+                ms,
+                json!({"axes": axes}),
+                serde_json::Value::Null,
+                serde_json::Value::Null,
+                Some(upload),
+            )?;
+            return Ok(true);
         }
 
         let frame = if asynchronous {
@@ -277,13 +324,20 @@ impl Audit {
         metrics["ui_pending_tick_ms"] = json!(self.pending_updates);
         metrics["upload"] = json!(upload);
         writeln!(self.log, "{metrics}").map_err(|e| e.to_string())?;
-        self.shots = if self.pose_index == 25 || self.pose_index == 36 {
+        self.shots = if self.pose_index == 25
+            || self.pose_index == 36
+            || (self.axis_sweep && stage == "KTF-001")
+        {
             vec![
                 "front", "rear", "side", "angle45", "contact", "fold", "grid",
             ]
         } else {
             vec!["front"]
         };
+        if self.viewer.skinning_audit && (self.pose_index == 0 || stage == "KTF-001") {
+            self.shots.push("weights");
+            self.shots.push("axes");
+        }
         self.shots.reverse();
         Ok(())
     }
@@ -396,6 +450,8 @@ impl Audit {
         writeln!(self.views, "{info}").map_err(|e| e.to_string())?;
         self.viewer.camera = camera;
         self.viewer.show_polygon_strain = shot == "grid";
+        self.viewer.show_joint_weights = shot == "weights";
+        self.viewer.show_joint_axes = shot == "axes";
         self.viewer.polygon_layout = None;
         eframe::App::update(&mut self.viewer, ctx, frame);
         let name = format!("{:03}-{shot}", self.pose_index);
@@ -414,17 +470,22 @@ impl eframe::App for Audit {
     }
 }
 
-pub(crate) fn run(model: PathBuf, output: PathBuf) -> Result<(), Box<dyn std::error::Error>> {
-    if !crate::ipc_contact::enabled() {
+pub(crate) fn run(
+    model: PathBuf,
+    output: PathBuf,
+    skinning_only: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    if !skinning_only && !crate::ipc_contact::enabled() {
         return Err("Set KTF_IPC_NATIVE or KTF_IPC_PYTHON for the IPC audit".into());
     }
     fs::create_dir(&output)?;
     let log = fs::File::create(output.join("metrics.jsonl"))?;
     let views = fs::File::create(output.join("views.jsonl"))?;
-    let capture_stages = std::env::var_os("KTF_AUDIT_SHELL_STAGES").is_some();
+    let capture_stages = !skinning_only && std::env::var_os("KTF_AUDIT_SHELL_STAGES").is_some();
     let activity = capture_stages || std::env::var_os("KTF_AUDIT_ACTIVITY").is_some();
     let bimanual = std::env::var_os("KTF_AUDIT_BIMANUAL").is_some();
-    let mut audit_poses = poses();
+    let axis_sweep = skinning_only && std::env::var_os("KTF_AUDIT_AXIS_SWEEP").is_some();
+    let mut audit_poses = if axis_sweep { axis_poses() } else { poses() };
     if let Ok(value) = std::env::var("KTF_AUDIT_SINGLE_POSE") {
         let index = value.parse::<usize>()?;
         let selected = audit_poses
@@ -440,7 +501,8 @@ pub(crate) fn run(model: PathBuf, output: PathBuf) -> Result<(), Box<dyn std::er
     if close_during.is_some_and(|index| index >= audit_poses.len()) {
         return Err("Invalid audit pose for shutdown".into());
     }
-    let coordinates = if activity || std::env::var_os("KTF_AUDIT_COORDS").is_some() {
+    let coordinates = if skinning_only || activity || std::env::var_os("KTF_AUDIT_COORDS").is_some()
+    {
         Some(fs::File::create(output.join("positions.f32"))?)
     } else {
         None
@@ -454,11 +516,42 @@ pub(crate) fn run(model: PathBuf, output: PathBuf) -> Result<(), Box<dyn std::er
         ..Default::default()
     };
     eframe::run_native(
-        "KTF · IPC audit",
+        if skinning_only {
+            "KTF · Skinning audit"
+        } else {
+            "KTF · IPC audit"
+        },
         options,
         Box::new(move |cc| {
-            let mut viewer = Viewer::new(cc, &model);
+            let mut viewer = Viewer::new_with_skinning_audit(cc, &model, skinning_only);
             viewer.audit_drives_core = true;
+            if skinning_only {
+                let model = viewer.model.as_mut().ok_or_else(|| viewer.error.clone())?;
+                if let Ok(method) = std::env::var("KTF_AUDIT_SKINNING_METHOD") {
+                    model.rig.preserve_volume = match method.as_str() {
+                        "lbs" => false,
+                        "dqs" => true,
+                        _ => return Err("KTF_AUDIT_SKINNING_METHOD accepts lbs or dqs".into()),
+                    };
+                }
+                let mut rig = model.rig.skinning_audit();
+                rig["audit_shoulder"] = json!(model.arms[0]);
+                serde_json::to_writer(fs::File::create(output.join("rig.json"))?, &rig)?;
+                fs::write(
+                    output.join("rest.f32"),
+                    bytemuck::cast_slice(&model.surface.rest),
+                )?;
+                let faces: Vec<_> = model
+                    .surface
+                    .body_faces
+                    .iter()
+                    .filter_map(|face| match &**face {
+                        [a, b, c] => Some([*a as u32, *b as u32, *c as u32]),
+                        _ => None,
+                    })
+                    .collect();
+                fs::write(output.join("faces.u32"), bytemuck::cast_slice(&faces))?;
+            }
             let stages = if capture_stages {
                 if viewer.core.is_none() {
                     return Err("Shell stage audit requires Core".into());
@@ -530,6 +623,8 @@ pub(crate) fn run(model: PathBuf, output: PathBuf) -> Result<(), Box<dyn std::er
                 stages,
                 right_arm_pose: None,
                 bimanual,
+                axis_sweep,
+                skinned: Vec::new(),
                 close_during,
                 poses: audit_poses,
                 pose_index: 0,

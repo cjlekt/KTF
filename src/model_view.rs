@@ -1125,6 +1125,14 @@ struct Model {
 }
 
 impl Model {
+    fn skinning_only(&mut self, girdle: bool, positions: &mut Vec<Vec3>) {
+        let offsets = girdle
+            .then(|| self.rig.shoulder_girdle_offsets(self.arms, &self.offsets))
+            .flatten();
+        self.rig
+            .evaluate_pose_into(offsets.as_deref().unwrap_or(&self.offsets), positions);
+    }
+
     fn copy_pose(&mut self, old: &Model) {
         self.offsets.clone_from(&old.offsets);
         self.joint = old.joint;
@@ -1354,6 +1362,7 @@ pub struct Viewer {
     spare_positions: Vec<Vec3>,
     spare_target: Vec<Vec3>,
     audit_drives_core: bool,
+    skinning_audit: bool,
     level: usize,
     alternate: Option<Model>,
     renderer: RenderState,
@@ -1363,6 +1372,9 @@ pub struct Viewer {
     loaded_path: Option<std::path::PathBuf>,
     show_chest_mask: bool,
     show_polygon_strain: bool,
+    show_joint_weights: bool,
+    show_joint_axes: bool,
+    weight_overlay_joint: Option<usize>,
     polygon_layout: Option<PolygonLayout>,
     error: String,
     tool: TouchTool,
@@ -1371,6 +1383,14 @@ pub struct Viewer {
 
 impl Viewer {
     pub fn new(cc: &eframe::CreationContext<'_>, path: &Path) -> Self {
+        Self::new_with_skinning_audit(cc, path, false)
+    }
+
+    fn new_with_skinning_audit(
+        cc: &eframe::CreationContext<'_>,
+        path: &Path,
+        skinning_audit: bool,
+    ) -> Self {
         cc.egui_ctx.style_mut(|style| {
             style.spacing.item_spacing = egui::vec2(8.0, 7.0);
             style.spacing.button_padding = egui::vec2(9.0, 4.0);
@@ -1388,6 +1408,7 @@ impl Viewer {
             spare_positions: Vec::new(),
             spare_target: Vec::new(),
             audit_drives_core: false,
+            skinning_audit,
             level: 0,
             alternate: None,
             renderer: cc.wgpu_render_state.clone().expect("wgpu renderer"),
@@ -1395,6 +1416,9 @@ impl Viewer {
             loaded_path: None,
             show_chest_mask: false,
             show_polygon_strain: false,
+            show_joint_weights: false,
+            show_joint_axes: false,
+            weight_overlay_joint: None,
             polygon_layout: None,
             camera: Camera::for_body(),
             path: path.to_string_lossy().into_owned(),
@@ -1414,6 +1438,9 @@ impl Viewer {
         self.spare_positions = Vec::new();
         self.spare_target = Vec::new();
         let Some(model) = self.model.as_mut() else { return; };
+        if self.skinning_audit {
+            return;
+        }
         if !crate::core::enabled() || model.leg_contact.chest_faces.is_empty()
             || model.leg_contact.triangles.is_empty() {
             model.pose();
@@ -1585,6 +1612,7 @@ impl Viewer {
         render::init(&self.renderer, &model.mesh.vertices, &model.mesh.indices);
         render::set_imported_materials(&self.renderer, &model.rig.appearance);
         self.polygon_layout = None;
+        self.weight_overlay_joint = None;
     }
 }
 
@@ -1645,6 +1673,10 @@ impl eframe::App for Viewer {
                         return;
                     };
                     ui.separator();
+                    ui.collapsing("Диагностика скиннинга", |ui| {
+                        refresh_colors |= ui.checkbox(&mut self.show_joint_weights, "Веса выбранной кости").changed();
+                        ui.checkbox(&mut self.show_joint_axes, "Локальные оси X / Y / Z");
+                    });
                     ui.strong(&model.rig.name);
                     if !model.rig.appearance.author_faces.is_empty() {
                         let f = &model.rig.appearance.author_faces;
@@ -1848,8 +1880,15 @@ impl eframe::App for Viewer {
                 self.camera.zoom(ui.input(|i| i.raw_scroll_delta.y));
             }
             if changed {
-                if self.core.is_some() { self.core_dirty = true; changed = false; }
-                else { model.pose(); }
+                if self.skinning_audit {
+                    model.skinning_only(true, &mut self.spare_positions);
+                    model.update_pose_mesh(&self.spare_positions, false);
+                } else if self.core.is_some() {
+                    self.core_dirty = true;
+                    changed = false;
+                } else {
+                    model.pose();
+                }
             }
             let settled = !touch_busy && self.core.as_ref().is_none_or(|core| {
                 !core.busy() && !self.core_dirty && !self.core_reset_pending
@@ -2029,7 +2068,25 @@ impl eframe::App for Viewer {
                 }
             }
             let layout_missing = self.polygon_layout.is_none();
-            let diagnostic =
+            let weights = self.show_joint_weights.then_some(model.joint).flatten();
+            let weights_changed = weights != self.weight_overlay_joint;
+            self.weight_overlay_joint = weights;
+            let diagnostic = if let Some(joint) =
+                weights.filter(|_| changed || refresh_colors || weights_changed)
+            {
+                let values = model.rig.joint_weights(joint);
+                let mut vertices = model.mesh.vertices.clone();
+                let mut offset = 0;
+                for face in model.surface.faces() {
+                    for (corner, &vertex) in face.iter().enumerate() {
+                        vertices[offset + corner].edge_and_mask[1] = values[vertex];
+                    }
+                    vertices[offset + face.len()].edge_and_mask[1] =
+                        face.iter().map(|&vertex| values[vertex]).sum::<f32>() / face.len() as f32;
+                    offset += face.len() + 1;
+                }
+                Some(vertices)
+            } else {
                 if self.show_polygon_strain && (changed || refresh_colors || layout_missing) {
                     let layout = self.polygon_layout.get_or_insert_with(|| {
                         PolygonLayout::new(&model.surface, &model.rig.appearance.author_faces)
@@ -2037,10 +2094,12 @@ impl eframe::App for Viewer {
                     Some(layout.color(&model.mesh.vertices))
                 } else {
                     None
-                };
-            let upload = diagnostic
-                .as_deref()
-                .or_else(|| (changed || refresh_colors).then_some(model.mesh.vertices.as_slice()));
+                }
+            };
+            let upload = diagnostic.as_deref().or_else(|| {
+                (changed || refresh_colors || weights_changed)
+                    .then_some(model.mesh.vertices.as_slice())
+            });
             if let Some(vertices) = upload {
                 render::upload(&self.renderer, vertices, self.core.as_ref().is_some_and(|core| !core.busy()));
             }
@@ -2052,20 +2111,53 @@ impl eframe::App for Viewer {
                 render::Display {
                     body: true,
                     grid: self.show_polygon_strain,
-                    mask: self.show_chest_mask,
+                    mask: self.show_chest_mask || weights.is_some(),
                     relief: false,
                     normal_map: model.rig.appearance.reference_normal,
                     animated_folds: model.skin.is_some(),
                     folds_only: model.skin.is_some(),
                     dsn: model.skin.is_some(),
                     strain: false,
-                    polygon_strain: self.show_polygon_strain,
+                    polygon_strain: self.show_polygon_strain && weights.is_none(),
                     lighting: render::SkinLighting {
                         scattering: false,
                         ..Default::default()
                     },
                 },
             );
+            if let Some(joint) = model.joint.filter(|_| self.show_joint_axes) {
+                let [origin, x, y, z] = model.rig.joint_axes(joint);
+                let m = self.camera.view_projection(rect.aspect_ratio());
+                let screen = |p: Vec3| {
+                    let q = m * p.extend(1.);
+                    (q.w > 0.).then(|| {
+                        let ndc = q.truncate() / q.w;
+                        egui::pos2(
+                            rect.center().x + rect.width() * ndc.x * 0.5,
+                            rect.center().y - rect.height() * ndc.y * 0.5,
+                        )
+                    })
+                };
+                if let Some(start) = screen(origin) {
+                    for (axis, name, color) in [
+                        (x, "X", egui::Color32::LIGHT_RED),
+                        (y, "Y", egui::Color32::LIGHT_GREEN),
+                        (z, "Z", egui::Color32::LIGHT_BLUE),
+                    ] {
+                        if let Some(end) = screen(origin + 0.25 * axis) {
+                            ui.painter()
+                                .line_segment([start, end], egui::Stroke::new(2_f32, color));
+                            ui.painter().text(
+                                end,
+                                egui::Align2::CENTER_CENTER,
+                                name,
+                                egui::FontId::monospace(11.),
+                                color,
+                            );
+                        }
+                    }
+                }
+            }
             if self.tool == TouchTool::Driver
                 && (response.hovered() || model.paint.stroke.is_some())
             {

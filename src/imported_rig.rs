@@ -1,6 +1,7 @@
 use std::{
     collections::HashMap,
     ffi::OsString,
+    num::NonZeroUsize,
     path::Path,
     process::Command,
     time::{SystemTime, UNIX_EPOCH},
@@ -17,6 +18,63 @@ use crate::{
     motion::{self, JointRole, MotionPose, MusclePair, ROLE_COUNT},
 };
 use glam::Mat3;
+
+mod shoulder_weights;
+
+#[derive(Clone, Copy)]
+struct DirectionalPair {
+    driver: usize,
+    slots: [usize; 2],
+    total: f32,
+    base: f32,
+    response: [f32; 4],
+}
+
+impl DirectionalPair {
+    fn weights(self, motion: [f32; 4]) -> [f32; 2] {
+        let share = self.base
+            + self
+                .response
+                .iter()
+                .zip(motion)
+                .map(|(response, strength)| (response - self.base) * strength)
+                .sum::<f32>();
+        let arm = share.clamp(0., 1.) * self.total;
+        [arm, self.total - arm]
+    }
+}
+
+struct ShoulderMotion {
+    joint: usize,
+    axis: Vec3,
+    inverse_length: f32,
+    mix: [f32; 4],
+}
+
+fn directional_motion(
+    rotation: Quat,
+    translation: Vec3,
+    axis: Vec3,
+    inverse_length: f32,
+) -> [f32; 4] {
+    // KTF-DOC KTF-037: For q = swing * twist, projecting q.xyz onto the
+    // twist axis gives sin(twist/2) * cos(swing/2). The other squared
+    // components give sin(swing/2)^2. The weighted twist signal vanishes
+    // at a perpendicular half turn, where the decomposition is ambiguous.
+    let along = rotation.xyz().dot(axis);
+    let translation_along = translation.dot(axis);
+    let mut mix = [
+        along * along,
+        (rotation.xyz() - along * axis).length_squared(),
+        (translation_along * inverse_length).powi(2),
+        ((translation - translation_along * axis).length() * inverse_length).powi(2),
+    ];
+    let sum = mix.iter().sum::<f32>();
+    for weight in &mut mix {
+        *weight /= sum + 0.045;
+    }
+    mix
+}
 
 #[derive(Clone, Copy)]
 struct Transform {
@@ -70,14 +128,30 @@ impl JointTransform {
     }
 }
 
+#[cfg(test)]
 fn skin_transform(
     palette: &[JointTransform],
     weights: &[(usize, f32)],
     preserve_volume: bool,
 ) -> Mat4 {
+    blend_skin(palette, weights, preserve_volume, None, false)
+}
+
+fn blend_skin(
+    palette: &[JointTransform],
+    weights: &[(usize, f32)],
+    preserve_volume: bool,
+    override_pair: Option<([usize; 2], [f32; 2])>,
+    continuous_half_turn: bool,
+) -> Mat4 {
     if let [(joint, _)] = *weights {
         return palette[joint].matrix;
     }
+    let linear = || {
+        weights.iter().fold(Mat4::ZERO, |sum, &(joint, weight)| {
+            sum + palette[joint].matrix * weight_of_joint(override_pair, joint, weight)
+        })
+    };
     if preserve_volume {
         // Align quaternion hemispheres before averaging rotations and their dual parts.
         let anchor = weights
@@ -89,12 +163,18 @@ fn skin_transform(
             let mut dual = real;
             let mut scale = 0.0;
             let mut all_rigid = true;
+            let mut agreement: f32 = 1.;
             for &(joint, weight) in weights {
+                let weight = weight_of_joint(override_pair, joint, weight);
                 let Some((r, d, s)) = palette[joint].dual else {
                     all_rigid = false;
                     break;
                 };
-                let signed = if r.dot(anchor) < 0.0 { -weight } else { weight };
+                let dot = r.dot(anchor);
+                if continuous_half_turn {
+                    agreement = agreement.min(dot.abs());
+                }
+                let signed = if dot < 0.0 { -weight } else { weight };
                 real = real + r * signed;
                 dual = dual + d * signed;
                 scale += s * weight;
@@ -103,17 +183,32 @@ fn skin_transform(
             if all_rigid && length > 1e-6 {
                 let rotation = real * length.recip();
                 let translation = (dual * (2.0 / length) * rotation.conjugate()).xyz();
-                return Mat4::from_scale_rotation_translation(
+                let transform = Mat4::from_scale_rotation_translation(
                     Vec3::splat(scale),
                     rotation,
                     translation,
                 );
+                if continuous_half_turn && agreement < 0.16 {
+                    // KTF-BUG KTF-038: the two shortest DQS arcs disagree near
+                    // a relative half-turn. Blend toward the common LBS limit
+                    // around the cut. This can shrink the joint under stress.
+                    let t = agreement / 0.16;
+                    let dq = t * t * (3. - 2. * t);
+                    return linear() * (1. - dq) + transform * dq;
+                }
+                return transform;
             }
         }
     }
-    weights.iter().fold(Mat4::ZERO, |sum, &(joint, weight)| {
-        sum + palette[joint].matrix * weight
-    })
+    linear()
+}
+
+fn weight_of_joint(pair: Option<([usize; 2], [f32; 2])>, joint: usize, base: f32) -> f32 {
+    match pair {
+        Some(([a, _], [x, _])) if joint == a => x,
+        Some(([_, b], [_, y])) if joint == b => y,
+        _ => base,
+    }
 }
 
 struct Skin {
@@ -124,7 +219,15 @@ struct Skin {
 struct Vertex {
     rest: Vec3,
     weights: Box<[(usize, f32)]>,
+    adjusted_weights: Option<Box<[(usize, f32)]>>,
+    directional: Option<NonZeroUsize>,
     morphs: Box<[Vec3]>,
+}
+
+impl Vertex {
+    fn skin_weights(&self) -> &[(usize, f32)] {
+        self.adjusted_weights.as_deref().unwrap_or(&self.weights)
+    }
 }
 
 struct Mesh {
@@ -398,7 +501,11 @@ pub struct ImportedRig {
     weights: Vec<Vec<f32>>,
     pose_scratch: Vec<f32>,
     palettes: Vec<Vec<JointTransform>>,
+    shoulder_weights_ms: Option<f64>,
+    shoulder_motion: Vec<ShoulderMotion>,
+    directional_pairs: Vec<DirectionalPair>,
     pub preserve_volume: bool,
+    continuous_half_turn: bool,
     sculpt_offsets: Vec<Vec3>,
     drivers: Vec<crate::sculpt::Driver>,
     driver_radius: f32,
@@ -723,6 +830,8 @@ impl ImportedRig {
                         local_vertices.push(Vertex {
                             rest,
                             weights: weights.into_boxed_slice(),
+                            adjusted_weights: None,
+                            directional: None,
                             morphs: morphs.into_boxed_slice(),
                         });
                         index
@@ -910,7 +1019,12 @@ impl ImportedRig {
             weights,
             pose_scratch: Vec::new(),
             palettes,
+            shoulder_weights_ms: None,
+            shoulder_motion: Vec::new(),
+            directional_pairs: Vec::new(),
             preserve_volume: false,
+            continuous_half_turn: std::env::var("KTF_SKINNING_CONTINUOUS_DQS")
+                .is_ok_and(|value| value == "1"),
             sculpt_offsets: Vec::new(),
             drivers: Vec::new(),
             driver_radius: 28.0,
@@ -938,14 +1052,140 @@ impl ImportedRig {
         for p in &mut rest {
             *p = rig.normalize_point(*p);
         }
-        Ok((
-            rig,
-            Surface {
-                rest,
-                quads: Vec::new(),
-                body_faces: faces,
-            },
-        ))
+        let surface = Surface {
+            rest,
+            quads: Vec::new(),
+            body_faces: faces,
+        };
+        let directional = std::env::var("KTF_SKINNING_DIRECTIONAL").is_ok_and(|mode| mode == "1");
+        if directional || std::env::var("KTF_SKINNING_WEIGHTS").is_ok_and(|mode| mode == "1") {
+            let start = std::time::Instant::now();
+            rig.adjust_shoulder_weights(&surface, directional);
+            rig.shoulder_weights_ms = Some(start.elapsed().as_secs_f64() * 1000.);
+        }
+        Ok((rig, surface))
+    }
+
+    fn adjust_shoulder_weights(&mut self, surface: &Surface, directional: bool) {
+        use JointRole::*;
+        let map = self.retarget();
+        let links = shoulder_weights::graph(surface);
+        for (arm, forearm) in [(LeftUpperArm, LeftForearm), (RightUpperArm, RightForearm)] {
+            let (Some(arm), Some(elbow)) = (map.joints[arm as usize], map.joints[forearm as usize])
+            else {
+                continue;
+            };
+            let Some(clavicle) = self.nodes[arm].parent else {
+                continue;
+            };
+            if !["shoulder", "collar", "clav"].iter().any(|name| {
+                self.nodes[clavicle]
+                    .name
+                    .to_ascii_lowercase()
+                    .contains(name)
+            }) {
+                continue;
+            }
+            let slots: Vec<_> = self
+                .meshes
+                .iter()
+                .map(|mesh| {
+                    let joints = &self.skins[mesh.skin?].joints;
+                    Some([
+                        joints.iter().position(|&j| j == arm)?,
+                        joints.iter().position(|&j| j == clavicle)?,
+                    ])
+                })
+                .collect();
+            let mut group = Vec::with_capacity(surface.rest.len());
+            for (mesh, slots) in self.meshes.iter().zip(&slots) {
+                group.extend(mesh.vertices.iter().map(|vertex| {
+                    slots.map_or([0.; 2], |slots| {
+                        slots.map(|slot| {
+                            vertex
+                                .weights
+                                .iter()
+                                .find(|&&(j, _)| j == slot)
+                                .map_or(0., |&(_, w)| w)
+                        })
+                    })
+                }));
+            }
+            let points = [arm, elbow, clavicle].map(|id| self.normalize_point(map.rest_points[id]));
+            let driver = self.shoulder_motion.len();
+            let direction = map.rest_points[elbow] - map.rest_points[arm];
+            if directional && direction.length_squared() > 1e-12 {
+                self.shoulder_motion.push(ShoulderMotion {
+                    joint: arm,
+                    axis: map.rest_rotations[arm].conjugate() * direction.normalize(),
+                    inverse_length: direction.length_recip(),
+                    mix: [0.; 4],
+                });
+            }
+            let ratio = shoulder_weights::adjust(
+                &links,
+                &surface.rest,
+                &group,
+                shoulder_weights::Shoulder {
+                    joint: points[0],
+                    elbow: points[1],
+                    clavicle: points[2],
+                },
+            );
+            let mut offset = 0;
+            for (mesh, slots) in self.meshes.iter_mut().zip(slots) {
+                let end = offset + mesh.vertices.len();
+                if let Some([arm, clavicle]) = slots {
+                    for (index, ((vertex, &[a, b]), &ratio)) in mesh
+                        .vertices
+                        .iter_mut()
+                        .zip(&group[offset..end])
+                        .zip(&ratio[offset..end])
+                        .enumerate()
+                    {
+                        let total = a + b;
+                        let corrected = total * ratio;
+                        if (a - corrected).abs() <= 1e-6 {
+                            continue;
+                        }
+                        let mut weights = vertex.skin_weights().to_vec();
+                        weights.retain(|&(slot, _)| slot != arm && slot != clavicle);
+                        weights.extend(
+                            [(arm, corrected), (clavicle, total - corrected)]
+                                .into_iter()
+                                .filter(|&(_, w)| w > 0.),
+                        );
+                        weights.sort_unstable_by_key(|&(slot, _)| slot);
+                        vertex.adjusted_weights = Some(weights.into_boxed_slice());
+                        if driver < self.shoulder_motion.len()
+                            && corrected > 0.
+                            && corrected < total
+                        {
+                            let segment = points[1] - points[0];
+                            let u = (surface.rest[offset + index] - points[0]).dot(segment)
+                                / segment.length_squared();
+                            let t = ((u + 0.1) / 0.55).clamp(0., 1.);
+                            let decay = 1. - t * t * (3. - 2. * t);
+                            let blend = decay * (4. * ratio * (1. - ratio));
+                            self.directional_pairs.push(DirectionalPair {
+                                driver,
+                                slots: [arm, clavicle],
+                                total,
+                                base: ratio,
+                                response: [
+                                    ratio * (1. - 0.40 * blend),
+                                    ratio,
+                                    ratio * (1. - 0.15 * blend),
+                                    ratio * (1. - 0.25 * blend),
+                                ],
+                            });
+                            vertex.directional = NonZeroUsize::new(self.directional_pairs.len());
+                        }
+                    }
+                }
+                offset = end;
+            }
+        }
     }
 
     pub fn driver_pose(&self) -> Vec<[f32; 4]> {
@@ -964,10 +1204,28 @@ impl ImportedRig {
 
     fn transform(&self, mesh: &Mesh, vertex: &Vertex) -> Mat4 {
         if let Some(skin) = mesh.skin.filter(|_| !vertex.weights.is_empty()) {
-            skin_transform(&self.palettes[skin], &vertex.weights, self.preserve_volume)
+            let pair = self.directional_pair(vertex).map(|pair| {
+                (
+                    pair.slots,
+                    pair.weights(self.shoulder_motion[pair.driver].mix),
+                )
+            });
+            blend_skin(
+                &self.palettes[skin],
+                vertex.skin_weights(),
+                self.preserve_volume,
+                pair,
+                self.continuous_half_turn,
+            )
         } else {
             self.worlds[mesh.node]
         }
+    }
+
+    fn directional_pair(&self, vertex: &Vertex) -> Option<DirectionalPair> {
+        vertex
+            .directional
+            .map(|id| self.directional_pairs[id.get() - 1])
     }
 
     pub fn posed_offsets(&self, local: &[Vec3]) -> Vec<Vec3> {
@@ -1088,6 +1346,65 @@ impl ImportedRig {
                 Some(self.joint_label(skin.joints[*joint]))
             })
         }).collect()
+    }
+
+    pub(crate) fn joint_weights(&self, joint: usize) -> Vec<f32> {
+        self.meshes
+            .iter()
+            .flat_map(|mesh| {
+                let slot = mesh
+                    .skin
+                    .and_then(|skin| self.skins[skin].joints.iter().position(|&id| id == joint));
+                mesh.vertices.iter().map(move |vertex| {
+                    slot.and_then(|slot| vertex.skin_weights().iter().find(|&&(id, _)| id == slot))
+                        .map_or(0.0, |&(_, weight)| weight)
+                })
+            })
+            .collect()
+    }
+
+    pub(crate) fn joint_axes(&self, joint: usize) -> [Vec3; 4] {
+        let world = self.worlds[joint];
+        [
+            self.normalize_point(world.w_axis.truncate()),
+            world.x_axis.truncate().normalize_or_zero(),
+            world.y_axis.truncate().normalize_or_zero(),
+            world.z_axis.truncate().normalize_or_zero(),
+        ]
+    }
+
+    pub(crate) fn skinning_audit(&self) -> serde_json::Value {
+        use serde_json::json;
+        let mut joint_bind = vec![Mat4::IDENTITY; self.nodes.len()];
+        for &id in &self.order {
+            let node = &self.nodes[id];
+            joint_bind[id] =
+                node.parent.map_or(Mat4::IDENTITY, |p| joint_bind[p]) * node.rest.matrix();
+        }
+        let joints: Vec<_> = self
+            .joint_ids
+            .iter()
+            .map(|&id| {
+                json!({
+                    "node": id, "name": self.nodes[id].name, "parent": self.nodes[id].parent,
+                    "local_translation": self.nodes[id].rest.translation.to_array(),
+                    "local_rotation": self.nodes[id].rest.rotation.to_array(),
+                    "local_scale": self.nodes[id].rest.scale.to_array(),
+                    "bind_world": joint_bind[id].to_cols_array(),
+                })
+            })
+            .collect();
+        let skins: Vec<_> = self.skins.iter().map(|skin| json!({
+            "joints": skin.joints, "inverse_bind": skin.inverse_bind.iter().map(Mat4::to_cols_array).collect::<Vec<_>>(),
+        })).collect();
+        let meshes: Vec<_> = self.meshes.iter().map(|mesh| json!({
+            "node": mesh.node, "skin": mesh.skin, "bind_world": joint_bind[mesh.node].to_cols_array(),
+            "weights": mesh.vertices.iter().map(|v| &v.weights).collect::<Vec<_>>(),
+            "adjusted": mesh.vertices.iter().map(|v| v.adjusted_weights.as_deref()).collect::<Vec<_>>(),
+            "channels": mesh.vertices.iter().map(|v| self.directional_pair(v).map(|p| (p.slots, p.total, p.base, p.response))).collect::<Vec<_>>(),
+        })).collect();
+        json!({"joints": joints, "skins": skins, "meshes": meshes, "preserve_volume": self.preserve_volume,
+            "shoulder_weights_ms": self.shoulder_weights_ms, "continuous_half_turn": self.continuous_half_turn})
     }
 
     fn normalize_point(&self, point: Vec3) -> Vec3 {
@@ -2030,6 +2347,16 @@ impl ImportedRig {
                 *target = JointTransform::new(self.worlds[joint] * inverse);
             }
         }
+        for channel in &mut self.shoulder_motion {
+            let id = channel.joint;
+            let rest = self.nodes[id].rest;
+            channel.mix = directional_motion(
+                rest.rotation.conjugate() * self.pose_rotations[id],
+                rest.rotation.conjugate() * (self.local[id].translation - rest.translation),
+                channel.axis,
+                channel.inverse_length,
+            );
+        }
         self.refresh_driver_normals();
         positions.clear();
         positions.reserve(self.meshes.iter().map(|m| m.vertices.len()).sum());
@@ -2051,7 +2378,7 @@ impl ImportedRig {
                     adjustments.get(positions.len()).and_then(Option::as_ref)
                 {
                     let skin = mesh.skin.expect("tissue skin");
-                    let mut weights = vertex.weights.to_vec();
+                    let mut weights = vertex.skin_weights().to_vec();
                     let total: f32 = weights
                         .iter()
                         .filter(|(j, _)| *j == child || *j == parent)
@@ -2065,15 +2392,20 @@ impl ImportedRig {
                             *w = total * (1.0 - fraction);
                         }
                     }
-                    let transform =
-                        skin_transform(&self.palettes[skin], &weights, self.preserve_volume);
+                    let transform = blend_skin(
+                        &self.palettes[skin],
+                        &weights,
+                        self.preserve_volume,
+                        None,
+                        self.continuous_half_turn,
+                    );
                     positions.push(self.normalize_point(transform.transform_point3(source)));
                     continue;
                 }
-                let world = if !self.preserve_volume {
+                let world = if !self.preserve_volume && vertex.directional.is_none() {
                     if let Some(skin) = mesh.skin.filter(|_| !vertex.weights.is_empty()) {
                         vertex
-                            .weights
+                            .skin_weights()
                             .iter()
                             .map(|&(joint, weight)| {
                                 self.palettes[skin][joint].matrix.transform_point3(source) * weight
@@ -2096,6 +2428,64 @@ fn canonical_bits(value: f32) -> u32 {
         0
     } else {
         value.to_bits()
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn directional_weights_preserve_the_pair_and_use_quaternion_sign_invariant_channels() {
+    let pair = DirectionalPair {
+        driver: 0,
+        slots: [0, 1],
+        total: 0.77,
+        base: 0.5,
+        response: [0.25, 0.55, 0.35, 0.45],
+    };
+    let q = Quat::from_rotation_y(std::f32::consts::PI);
+    let measure = |q, t| directional_motion(q, t, Vec3::Y, 2.);
+    assert_eq!(measure(q, Vec3::ZERO), measure(-q, Vec3::ZERO));
+    assert_eq!(measure(Quat::IDENTITY, Vec3::ZERO), [0.; 4]);
+    let weights = pair.weights(measure(q, Vec3::ZERO));
+    assert!(weights[0] < pair.base * pair.total);
+    assert!((weights.iter().sum::<f32>() - pair.total).abs() < 1e-6);
+    assert!(measure(Quat::from_rotation_x(1.), Vec3::ZERO)[1] > 0.9 - 0.1);
+    assert!(measure(Quat::IDENTITY, Vec3::Y)[2] > 0.95);
+    assert!(measure(Quat::IDENTITY, Vec3::X)[3] > 0.95);
+}
+
+#[cfg(test)]
+#[test]
+fn optional_half_turn_blend_removes_the_dqs_branch_discontinuity() {
+    let posed = |angle: f32, guarded| {
+        let palette = [
+            JointTransform::new(Mat4::IDENTITY),
+            JointTransform::new(Mat4::from_rotation_y(angle.to_radians())),
+        ];
+        blend_skin(&palette, &[(0, 0.55), (1, 0.45)], true, None, guarded).transform_point3(Vec3::X)
+    };
+    assert!(posed(179.9, false).distance(posed(180.1, false)) > 1.);
+    assert!(posed(179.9, true).distance(posed(180.1, true)) < 0.002);
+}
+
+#[cfg(test)]
+#[test]
+fn directional_skinning_preserves_a_common_rigid_motion() {
+    let global =
+        Mat4::from_rotation_translation(Quat::from_rotation_x(0.61), Vec3::new(-0.3, 0.8, 0.4));
+    let transforms = [
+        Mat4::IDENTITY,
+        Mat4::from_rotation_translation(Quat::from_rotation_y(3.0), Vec3::X * 0.2),
+    ];
+    let weights = [(0, 0.27), (1, 0.73)];
+    let pair = Some(([0, 1], [0.38, 0.62]));
+    let point = Vec3::new(0.3, 0.1, -0.4);
+    for turn_blend in [false, true] {
+        let evaluate = |palette: &[JointTransform]| {
+            blend_skin(palette, &weights, true, pair, turn_blend).transform_point3(point)
+        };
+        let local = evaluate(&transforms.map(JointTransform::new));
+        let moved = evaluate(&transforms.map(|transform| JointTransform::new(global * transform)));
+        assert!(global.transform_point3(local).distance(moved) < 1e-5);
     }
 }
 
