@@ -68,6 +68,7 @@ def table(css, cells):
     widths = {
         2: [115, 375],
         3: [122, 186, 182],
+        4: [55, 135, 145, 155],
         7: [110, 32, 48, 48, 48, 80, 124],
     }[len(cells[0])]
     entries = [[paragraph(css, value, "HeaderCell" if row == 0 else "Cell")
