@@ -22,6 +22,7 @@
 #include <cstdio>
 #include <limits>
 #include <memory>
+#include <numeric>
 #include <set>
 #include <stdexcept>
 #include <unordered_set>
@@ -148,6 +149,8 @@ struct LinearScratch {
 struct ktf_ipc_session {
     uint32_t threads;
     bool tissue;
+    bool advanced = false, whole_shell = false;
+    double shell_scale = 1., support_jump_sq = 0.;
     int dimension;
     tbb::task_arena arena;
     Activity activity;
@@ -161,7 +164,8 @@ struct ktf_ipc_session {
     std::vector<Edge> measured;
     std::vector<Cell> cells;
     Sparse material, constant_hessian, correction, hessian;
-    VectorXd anchor, inertia, last, previous, support, prediction, x, trial, delta, gradient, direction;
+    VectorXd anchor, inertia, last, previous, support, previous_support,
+        prediction, x, trial, delta, gradient, direction;
     MatrixXd last_local, trial_local, prefix_local, motion, anchors;
     Terms current, candidate;
     ipc::NormalCollisions last_contacts, final_contacts;
@@ -247,6 +251,7 @@ struct ktf_ipc_session {
             patch[i] = groups[used[i]];
         }
         gather(last, last_local);
+        shell_scale = (last_local.colwise().maxCoeff() - last_local.colwise().minCoeff()).norm();
         mesh = ipc::CollisionMesh(last_local, edge_indices, faces);
 
         std::unordered_set<uint64_t> excluded;
@@ -338,7 +343,7 @@ struct ktf_ipc_session {
         profile.time(ktf::narrow, [&] { normal.build(candidates, mesh, vertices, activation_distance, 0.); });
     }
 
-    double ccd_step(ktf::Profile& profile)
+    double ccd_step(ktf::Profile& profile, int iteration)
     {
         // KTF-INVARIANT: IPC Toolkit owns the CCD test and accepted step size.
         // The optional broad phase only rejects provably separated swept pairs.
@@ -364,15 +369,27 @@ struct ktf_ipc_session {
             ktf::AdaptiveBroad* tree;
             ~Release() { if (tree) tree->release_packed(); }
         } release{packing ? &swept_broad : nullptr};
+        const bool adaptive = (profile.flags & KTF_IPC_ADAPTIVE_PREFIX) != 0;
+        double horizon = 0.8;
+        bool scout = false;
         if (packing && (profile.flags & KTF_IPC_PREFIX_CCD)
-            && (trial_local - current.local).rowwise().squaredNorm().maxCoeff() > 0.09) {
+            && (!adaptive || (iteration == 0 && support_jump_sq > 0.0081 * shell_scale * shell_scale))) {
+            const double sweep_sq = (trial_local - current.local).rowwise().squaredNorm().maxCoeff();
+            scout = sweep_sq > 0.09;
+            if (adaptive) {
+                // KTF-PERF KTF-035: investigate only a large command jump at
+                // the first Newton direction. Normal iterations skip the scout.
+                const double relative = std::sqrt(sweep_sq) / std::max(1e-8, shell_scale);
+                horizon = std::clamp(0.76 + 0.16 * relative, 0.76, 0.86);
+            }
+        }
+        if (scout) {
             ++g2.prefix_attempts;
             // KTF-INVARIANT KTF-031: prefix boxes cover the original linear
             // trajectory up to the trial horizon, with padding beyond Toolkit
             // 1.6.1's effective CCD distance cap (1e-4 at dmin=0).
             // Use original end positions in CCD and accept only a witnessed
             // earlier impact. An empty/clear prefix cannot shorten a step.
-            constexpr double horizon = 0.8;
             constexpr double padding = 1e-4 + 2 * ipc::TightInclusionCCD::DEFAULT_TOLERANCE;
             Release release_prefix{&prefix_broad};
             const auto tested = profile.time(ktf::broad, [&] {
@@ -678,6 +695,7 @@ struct ktf_ipc_session {
 
     void advance(const float* input, float* output, ktf_ipc_stats& stats, ktf::Profile& profile)
     {
+        advanced = true;
         g2 = {};
         g2.full_dofs = g2.min_reduced_dofs = dimension;
         if (profile.flags & KTF_IPC_REDUCED_DIRECTION) {
@@ -693,6 +711,10 @@ struct ktf_ipc_session {
         support = Eigen::Map<const Eigen::VectorXf>(input, dimension).cast<double>();
         if (!support.allFinite()) {
             throw std::invalid_argument("Invalid IPC support");
+        }
+        if (profile.flags & KTF_IPC_ADAPTIVE_PREFIX) {
+            const VectorXd& base = previous_support.size() ? previous_support : last;
+            support_jump_sq = (support - base).reshaped(3, dimension / 3).colwise().squaredNorm().maxCoeff();
         }
         stats.boundary_ms += elapsed(clock);
         profile.switch_to(ktf::other);
@@ -760,7 +782,7 @@ struct ktf_ipc_session {
             clock = Clock::now();
             trial = x + direction;
             gather(trial, trial_local);
-            double alpha = ccd_step(profile);
+            double alpha = ccd_step(profile, iteration);
             stats.ccd_ms += elapsed(clock);
             clock = Clock::now();
             bool accepted = false;
@@ -821,6 +843,9 @@ struct ktf_ipc_session {
         Eigen::Map<Eigen::VectorXf>(output, dimension) = x.cast<float>();
         previous.swap(last);
         last.swap(x);
+        if (profile.flags & KTF_IPC_ADAPTIVE_PREFIX) {
+            previous_support = support;
+        }
         stats.boundary_ms += elapsed(clock);
         stats.boundary_copy_bytes = 2 * static_cast<uint64_t>(dimension) * sizeof(float);
         stats.tracked_buffer_growths = (triplet_capacity < triplets.capacity())
@@ -861,7 +886,8 @@ uint32_t ktf_ipc_version(void) { return KTF_IPC_ABI_VERSION; }
 uint32_t ktf_ipc_stage_g(void)
 {
     return KTF_IPC_REFIT | KTF_IPC_TEMPORAL | KTF_IPC_STREAM_CCD | KTF_IPC_PACKED_CCD
-        | KTF_IPC_SWEPT_REFIT | KTF_IPC_PREFIX_CCD | KTF_IPC_REDUCED_DIRECTION | KTF_IPC_VERIFY_PREFIX;
+        | KTF_IPC_SWEPT_REFIT | KTF_IPC_PREFIX_CCD | KTF_IPC_REDUCED_DIRECTION | KTF_IPC_VERIFY_PREFIX
+        | KTF_IPC_ADAPTIVE_PREFIX;
 }
 
 int32_t ktf_ipc_get_g2_metrics(const ktf_ipc_session* session, ktf_ipc_g2_metrics* result)
@@ -894,6 +920,51 @@ int32_t ktf_ipc_create(const ktf_ipc_geometry* geometry, ktf_ipc_session** out, 
 }
 
 void ktf_ipc_destroy(ktf_ipc_session* session) { delete session; }
+
+int32_t ktf_ipc_use_whole_shell(ktf_ipc_session* session, const uint32_t* triangles,
+                              size_t count, char* error, size_t size)
+{
+    return guarded(error, size, [&] {
+        if (!session || !triangles || !count || count > size_t(INT32_MAX / 3)
+            || session->advanced || session->whole_shell) {
+            throw std::invalid_argument("Invalid whole-shell configuration");
+        }
+        Eigen::MatrixXi faces(count, 3);
+        std::set<std::pair<int, int>> topology_edges;
+        for (size_t face = 0; face < count; ++face) {
+            const auto* ids = triangles + 3 * face;
+            for (int k = 0; k < 3; ++k) {
+                const int a = session->checked_vertex(ids[k]);
+                const int b = session->checked_vertex(ids[(k + 1) % 3]);
+                if (a == b) {
+                    throw std::invalid_argument("Whole shell contains a repeated triangle vertex");
+                }
+                faces(face, k) = a;
+                topology_edges.emplace(std::min(a, b), std::max(a, b));
+            }
+        }
+        Eigen::MatrixXi edges(topology_edges.size(), 2);
+        int row = 0;
+        for (const auto& [a, b] : topology_edges) {
+            edges.row(row++) << a, b;
+        }
+        const MatrixXd rest = Eigen::Map<const Eigen::Matrix<double, Eigen::Dynamic, 3, Eigen::RowMajor>>(
+            session->last.data(), session->dimension / 3, 3);
+        auto candidate = ipc::CollisionMesh(rest, edges, faces);
+        session->run([&] {
+            // KTF-INVARIANT KTF-034: contact barriers require an admissible
+            // beginning. Import diagnostics and untangling are separate.
+            ipc::LBVH validation;
+            if (ipc::has_intersections(candidate, rest, &validation)) {
+                throw std::invalid_argument("Whole shell starts with self-intersections; run import diagnostics");
+            }
+        });
+        session->mesh = std::move(candidate);
+        session->used.resize(rest.rows());
+        std::iota(session->used.begin(), session->used.end(), 0);
+        session->whole_shell = true;
+    });
+}
 
 int32_t ktf_ipc_advance(ktf_ipc_session* session, const float* input, float* output, size_t vertices,
                        ktf_ipc_stats* stats, char* error, size_t size)

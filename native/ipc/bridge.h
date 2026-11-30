@@ -47,6 +47,9 @@ typedef struct ktf_ipc_stats {
 
 KTF_IPC_API uint32_t ktf_ipc_version(void);
 KTF_IPC_API int32_t ktf_ipc_create(const ktf_ipc_geometry*, ktf_ipc_session**, char*, size_t);
+/* Optional extension. Configure once before advance; rejects intersecting rest meshes. */
+KTF_IPC_API int32_t ktf_ipc_use_whole_shell(
+    ktf_ipc_session*, const uint32_t* triangles, size_t triangle_count, char*, size_t);
 /* A session has one calling owner. Destroy only after any synchronous call returns. */
 KTF_IPC_API void ktf_ipc_destroy(ktf_ipc_session*);
 /* Caller owns the two XYZ buffers. Their memory is never retained by the library. */
@@ -64,6 +67,7 @@ KTF_IPC_API int32_t ktf_ipc_advance(ktf_ipc_session*, const float*, float*, size
 #define KTF_IPC_PREFIX_CCD 128u
 #define KTF_IPC_REDUCED_DIRECTION 256u
 #define KTF_IPC_VERIFY_PREFIX 512u
+#define KTF_IPC_ADAPTIVE_PREFIX 1024u
 KTF_IPC_API uint32_t ktf_ipc_stage_g(void);
 typedef struct ktf_ipc_g2_metrics {
     uint64_t full_dofs, min_reduced_dofs, peak_reduced_nnz;

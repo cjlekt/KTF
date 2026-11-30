@@ -1080,6 +1080,16 @@ impl ImportedRig {
         )
     }
 
+    pub(crate) fn dominant_joint_labels(&self) -> Vec<Option<String>> {
+        self.meshes.iter().flat_map(|mesh| {
+            mesh.vertices.iter().map(|vertex| {
+                let skin = &self.skins[mesh.skin?];
+                let (joint, _) = vertex.weights.iter().max_by(|a, b| a.1.total_cmp(&b.1))?;
+                Some(self.joint_label(skin.joints[*joint]))
+            })
+        }).collect()
+    }
+
     fn normalize_point(&self, point: Vec3) -> Vec3 {
         (point - self.center) / self.world_units_per_ktf_unit
     }

@@ -72,6 +72,7 @@ pub(crate) struct ContactGeometry<'a> {
     pub mobility: &'a [f32],
     pub chest: &'a [[usize; 3]],
     pub limb: &'a [[usize; 3]],
+    pub shell: &'a [Box<[usize]>],
 }
 
 pub(crate) struct ContactScene {
@@ -80,6 +81,7 @@ pub(crate) struct ContactScene {
     mobility: Vec<f32>,
     chest: Vec<[usize; 3]>,
     limb: Vec<[usize; 3]>,
+    shell: Vec<Box<[usize]>>,
 }
 
 impl ContactGeometry<'_> {
@@ -90,6 +92,11 @@ impl ContactGeometry<'_> {
             mobility: self.mobility.to_vec(),
             chest: self.chest.to_vec(),
             limb: self.limb.to_vec(),
+            shell: if std::env::var_os("KTF_IPC_WHOLE_SHELL").is_some() {
+                self.shell.to_vec()
+            } else {
+                Vec::new()
+            },
         }
     }
 }
@@ -102,6 +109,7 @@ impl ContactScene {
             mobility: &self.mobility,
             chest: &self.chest,
             limb: &self.limb,
+            shell: &self.shell,
         }
     }
 }
@@ -161,6 +169,9 @@ pub(crate) fn start_backend(
             cancel,
         )?))
     } else {
+        if std::env::var_os("KTF_IPC_WHOLE_SHELL").is_some() {
+            return Err("Whole-shell IPC requires the native backend".into());
+        }
         Ok(Box::new(Worker::start_with(geometry, cancel)?))
     }
 }

@@ -160,6 +160,7 @@ impl Profile {
 
 type Version = unsafe extern "C" fn() -> u32;
 type Create = unsafe extern "C" fn(*const Geometry, *mut *mut Session, *mut c_char, usize) -> i32;
+type SetupShell = unsafe extern "C" fn(*mut Session, *const u32, usize, *mut c_char, usize) -> i32;
 type Destroy = unsafe extern "C" fn(*mut Session);
 type Advance = unsafe extern "C" fn(
     *mut Session,
@@ -291,7 +292,8 @@ impl Native {
             | (u32::from(std::env::var_os("KTF_IPC_SWEPT_REFIT").is_some()) << 6)
             | (u32::from(std::env::var_os("KTF_IPC_PREFIX_CCD").is_some()) << 7)
             | (u32::from(std::env::var_os("KTF_IPC_REDUCED_DIRECTION").is_some()) << 8)
-            | (u32::from(std::env::var_os("KTF_IPC_VERIFY_PREFIX").is_some()) << 9);
+            | (u32::from(std::env::var_os("KTF_IPC_VERIFY_PREFIX").is_some()) << 9)
+            | (u32::from(std::env::var_os("KTF_IPC_ADAPTIVE_PREFIX").is_some()) << 10);
         let read_g2 = unsafe {
             library
                 .get::<ReadG2>(b"ktf_ipc_get_g2_metrics\0")
@@ -306,6 +308,9 @@ impl Native {
         }
         if flags & 512 != 0 && flags & 128 == 0 {
             return Err("Prefix verification requires prefix CCD".into());
+        }
+        if flags & 1024 != 0 && flags & 128 == 0 {
+            return Err("Adaptive prefix requires prefix CCD".into());
         }
         let adaptive_flags = flags & !3;
         if adaptive_flags != 0 {
@@ -329,13 +334,56 @@ impl Native {
         let links = indices(input.links)?;
         let chest = indices(input.chest)?;
         let limb = indices(input.limb)?;
+        let shell = if std::env::var_os("KTF_IPC_WHOLE_SHELL").is_some() {
+            let configure = unsafe {
+                *library
+                    .get::<SetupShell>(b"ktf_ipc_use_whole_shell\0")
+                    .map_err(|_| "Whole-shell IPC requires the G3 native library")?
+            };
+            if input.shell.is_empty() || input.shell.iter().any(|face| face.len() != 3) {
+                return Err("Whole-shell IPC requires an imported triangle mesh".into());
+            }
+            let faces = input
+                .shell
+                .iter()
+                .flat_map(|face| face.iter().copied())
+                .map(u32::try_from)
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|e| e.to_string())?;
+            Some((configure, faces))
+        } else {
+            None
+        };
         let vertices = input.rest.len();
         if input.mobility.len() != vertices || vertices == 0 {
             return Err("Wrong number of native IPC geometry attributes".into());
         }
         let tissue = std::env::var("KTF_IPC_TISSUE").is_ok_and(|value| value == "1");
+        let original: &[f32] = bytemuck::cast_slice(input.rest);
+        let recovered = if let Some(path) = std::env::var_os("KTF_IPC_RECOVERY_DIR") {
+            if shell.is_none() {
+                return Err("Recovery copy requires whole-shell IPC".into());
+            }
+            let path = std::path::PathBuf::from(path);
+            let before = std::fs::read(path.join("rest-before.f32")).map_err(|e| e.to_string())?;
+            if before.as_slice() != bytemuck::cast_slice::<f32, u8>(original) {
+                return Err("Recovery copy does not match the imported rest positions".into());
+            }
+            let after = std::fs::read(path.join("rest-after.f32")).map_err(|e| e.to_string())?;
+            if after.len() != before.len() || !path.join("repair.json").is_file() {
+                return Err("Incomplete recovery copy".into());
+            }
+            Some(
+                after
+                    .chunks_exact(4)
+                    .map(|word| f32::from_le_bytes(word.try_into().unwrap()))
+                    .collect::<Vec<_>>(),
+            )
+        } else {
+            None
+        };
         let geometry = Geometry {
-            rest: bytemuck::cast_slice(input.rest).as_ptr(),
+            rest: recovered.as_deref().unwrap_or(original).as_ptr(),
             mobility: input.mobility.as_ptr(),
             vertices,
             links: links.as_ptr(),
@@ -363,6 +411,21 @@ impl Native {
             return Err(failure(&error, "initialization"));
         }
         let handle = NonNull::new(handle).ok_or("Native IPC returned an empty session")?;
+        if let Some((configure, faces)) = shell {
+            let status = unsafe {
+                configure(
+                    handle.as_ptr(),
+                    faces.as_ptr(),
+                    faces.len() / 3,
+                    error.as_mut_ptr().cast(),
+                    error.len(),
+                )
+            };
+            if status != 0 {
+                unsafe { destroy(handle.as_ptr()) };
+                return Err(failure(&error, "whole-shell initialization"));
+            }
+        }
         Ok(Self {
             handle,
             destroy,
@@ -488,6 +551,7 @@ impl PoseBackend for Native {
             }
             metrics["stage_g2"]["prefix_ccd"] = json!(self.flags & 128 != 0);
             metrics["stage_g2"]["reduced_direction"] = json!(self.flags & 256 != 0);
+            metrics["stage_g3"]["adaptive_prefix"] = json!(self.flags & 1024 != 0);
         }
         Ok((output, status, metrics))
     }

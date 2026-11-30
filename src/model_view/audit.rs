@@ -14,6 +14,7 @@ struct Audit {
     views: fs::File,
     coordinates: Option<fs::File>,
     activity: Option<fs::File>,
+    stages: Option<StageCapture>,
     right_arm_pose: Option<Vec3>,
     bimanual: bool,
     close_during: Option<usize>,
@@ -26,6 +27,12 @@ struct Audit {
     shots: Vec<&'static str>,
     pending: Option<(String, Instant, bool)>,
     error: std::sync::Arc<std::sync::Mutex<Option<String>>>,
+}
+
+struct StageCapture {
+    skinning: fs::File,
+    visible: fs::File,
+    points: Vec<Vec3>,
 }
 
 fn poses() -> Vec<(String, Vec3)> {
@@ -196,10 +203,38 @@ impl Audit {
             file.write_all(bytemuck::cast_slice(support))
                 .map_err(|e| e.to_string())?;
         }
+        if let Some(stages) = &mut self.stages {
+            let girdle = model
+                .rig
+                .shoulder_girdle_offsets(model.arms, &model.offsets);
+            model.rig.evaluate_pose_into(
+                girdle.as_deref().unwrap_or(&model.offsets),
+                &mut stages.points,
+            );
+            stages
+                .skinning
+                .write_all(bytemuck::cast_slice(&stages.points))
+                .map_err(|e| e.to_string())?;
+        }
         let publishing = Instant::now();
         self.viewer.publish_pose(frame.unwrap());
         let ms = (elapsed_before_diagnostics + publishing.elapsed()).as_secs_f64() * 1000.0;
         let model = self.viewer.model.as_ref().unwrap();
+        if let Some(stages) = &mut self.stages {
+            stages.points.resize(model.surface.rest.len(), Vec3::ZERO);
+            let mut offset = 0;
+            for face in model.surface.faces() {
+                for (corner, &vertex) in face.iter().enumerate() {
+                    stages.points[vertex] =
+                        Vec3::from_array(model.mesh.vertices[offset + corner].position);
+                }
+                offset += face.len() + 1;
+            }
+            stages
+                .visible
+                .write_all(bytemuck::cast_slice(&stages.points))
+                .map_err(|e| e.to_string())?;
+        }
         let upload = render::upload(&self.viewer.renderer, &model.mesh.vertices, true);
         self.write_pose(&stage, pose, ms, values, solver, revision, Some(upload))?;
         Ok(true)
@@ -386,13 +421,23 @@ pub(crate) fn run(model: PathBuf, output: PathBuf) -> Result<(), Box<dyn std::er
     fs::create_dir(&output)?;
     let log = fs::File::create(output.join("metrics.jsonl"))?;
     let views = fs::File::create(output.join("views.jsonl"))?;
-    let activity = std::env::var_os("KTF_AUDIT_ACTIVITY").is_some();
+    let capture_stages = std::env::var_os("KTF_AUDIT_SHELL_STAGES").is_some();
+    let activity = capture_stages || std::env::var_os("KTF_AUDIT_ACTIVITY").is_some();
     let bimanual = std::env::var_os("KTF_AUDIT_BIMANUAL").is_some();
+    let mut audit_poses = poses();
+    if let Ok(value) = std::env::var("KTF_AUDIT_SINGLE_POSE") {
+        let index = value.parse::<usize>()?;
+        let selected = audit_poses
+            .get(index)
+            .ok_or("Invalid single audit pose")?
+            .clone();
+        audit_poses = vec![selected];
+    }
     let close_during = std::env::var("KTF_AUDIT_CLOSE_DURING")
         .ok()
         .map(|value| value.parse::<usize>())
         .transpose()?;
-    if close_during.is_some_and(|index| index >= poses().len()) {
+    if close_during.is_some_and(|index| index >= audit_poses.len()) {
         return Err("Invalid audit pose for shutdown".into());
     }
     let coordinates = if activity || std::env::var_os("KTF_AUDIT_COORDS").is_some() {
@@ -414,6 +459,27 @@ pub(crate) fn run(model: PathBuf, output: PathBuf) -> Result<(), Box<dyn std::er
         Box::new(move |cc| {
             let mut viewer = Viewer::new(cc, &model);
             viewer.audit_drives_core = true;
+            let stages = if capture_stages {
+                if viewer.core.is_none() {
+                    return Err("Shell stage audit requires Core".into());
+                }
+                let model = viewer.model.as_ref().ok_or_else(|| viewer.error.clone())?;
+                serde_json::to_writer(
+                    fs::File::create(output.join("shell-regions.json"))?,
+                    &json!({
+                        "joint": model.rig.dominant_joint_labels(),
+                        "chest_faces": model.leg_contact.chest_faces,
+                        "limb_faces": model.leg_contact.triangles,
+                    }),
+                )?;
+                Some(StageCapture {
+                    skinning: fs::File::create(output.join("skinning.f32"))?,
+                    visible: fs::File::create(output.join("visible.f32"))?,
+                    points: Vec::new(),
+                })
+            } else {
+                None
+            };
             let activity = if activity {
                 let model = viewer.model.as_ref().ok_or_else(|| viewer.error.clone())?;
                 fs::write(
@@ -461,10 +527,11 @@ pub(crate) fn run(model: PathBuf, output: PathBuf) -> Result<(), Box<dyn std::er
                 views,
                 coordinates,
                 activity,
+                stages,
                 right_arm_pose: None,
                 bimanual,
                 close_during,
-                poses: poses(),
+                poses: audit_poses,
                 pose_index: 0,
                 warm_done: false,
                 waiting: false,

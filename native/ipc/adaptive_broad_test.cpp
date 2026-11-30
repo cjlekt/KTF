@@ -165,16 +165,19 @@ int main()
             ipc::Candidates all;
             all.build(mesh, start, end, 0., &stock);
             double full = all.compute_collision_free_stepsize(mesh, start, end, 0.);
-            const double horizon = 0.6;
-            Eigen::MatrixXd prefix = start + horizon * (end - start);
-            stream.build(start, prefix, mesh.edges(), mesh.faces(), 0.000102);
-            stream.collect_packed();
-            double limited = stream.packed_ccd(mesh, start, end, horizon);
-            stream.release_packed();
-            require((limited < horizon) == (full < horizon),
-                "Prefix CCD lost an impact or invented an accepted step");
-            if (full < horizon) {
-                require(std::abs(full - limited) <= 2e-6, "Prefix CCD changed the earlier TOI");
+            for (double horizon : {0.60, 0.76, 0.80, 0.86}) {
+                Eigen::MatrixXd prefix = start + horizon * (end - start);
+                stream.build(start, prefix, mesh.edges(), mesh.faces(), 0.000102);
+                const auto packed = stream.collect_packed();
+                double limited = stream.packed_ccd(mesh, start, end, horizon);
+                stream.release_packed();
+                require((limited < horizon) == (full < horizon),
+                    "Prefix CCD lost an impact or invented an accepted step");
+                if (full < horizon) {
+                    require(packed.ee > 0 && packed.vf > 0,
+                        "Prefix fixture needs both candidate types");
+                    require(std::abs(full - limited) <= 2e-6, "Prefix CCD changed the earlier TOI");
+                }
             }
         }
         require(rejected > 0 && confirmed_impacts > 0, "Missing positive/negative CCD coverage");

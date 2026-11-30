@@ -673,6 +673,7 @@ impl BodyContact {
         crate::ipc_contact::ContactGeometry {
             rest: &surface.rest, links: &self.contact_edges, mobility: &self.contact_mobility,
             chest: &self.chest_faces, limb: &self.triangles,
+            shell: &surface.body_faces,
         }
     }
 

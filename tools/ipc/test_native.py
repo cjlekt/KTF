@@ -110,6 +110,32 @@ class NativeParity(unittest.TestCase):
         self.addCleanup(native.close)
         return native
 
+    def test_whole_shell_prevents_unmasked_tunneling_and_refuses_intersecting_start(self):
+        data = scene()
+        data["rest"] += [[.2, .2, .055], [1.2, .2, .055], [.2, 1.2, .055]]
+        data["mobility"] += [1.] * 3
+        faces = np.asarray(data["chest"] + data["limb"] + [[6, 7, 8]], dtype=np.uint32)
+        control, full = self.backend(data), self.backend(data)
+        attach = getattr(full.dll, "ktf_ipc_use_whole_shell", None)
+        if attach is None:
+            self.skipTest("requires whole-shell IPC")
+        attach.argtypes = [c.c_void_p, U32, c.c_size_t, c.c_char_p, c.c_size_t]
+        def enable(session):
+            return attach(session.handle, faces.ctypes.data_as(U32), len(faces),
+                          session.error, len(session.error))
+        full.check(enable(full))
+        target = np.asarray(data["rest"], dtype=np.float32)
+        target[6:, 2] = -.08
+        for _ in range(3):
+            base, _ = control.step(target)
+            candidate, _ = full.step(target)
+        self.assertLess(base[6:, 2].mean(), base[:3, 2].mean())
+        self.assertGreater(candidate[6:, 2].mean(), candidate[3:6, 2].mean())
+
+        dirty = dict(data, rest=[row[:] for row in data["rest"]])
+        dirty["rest"][6][2] = -.02
+        self.assertNotEqual(enable(self.backend(dirty)), 0)
+
     def test_barrier_friction_derivatives_and_ccd(self):
         data = scene()
         native, python = self.backend(data), Tissue(data)

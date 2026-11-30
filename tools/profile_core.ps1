@@ -9,6 +9,15 @@ $Binary = (Resolve-Path -LiteralPath $Binary).Path
 $Model = (Resolve-Path -LiteralPath $Model).Path
 New-Item -ItemType Directory -Path $Output -Force | Out-Null
 $Output = (Resolve-Path -LiteralPath $Output).Path
+$dumpTool = $null
+if ($env:KTF_AUDIT_PROCDUMP) {
+    $dumpTool = (Resolve-Path -LiteralPath $env:KTF_AUDIT_PROCDUMP).Path
+    $signature = Get-AuthenticodeSignature -FilePath $dumpTool
+    if ($signature.Status -ne 'Valid' -or $signature.SignerCertificate.Subject -notmatch 'CN=Microsoft Corporation' -or
+        (Split-Path -Leaf $dumpTool) -notmatch '^procdump(64|64a)?\.exe$') {
+        throw 'KTF_AUDIT_PROCDUMP must point to a signed Microsoft ProcDump.'
+    }
+}
 
 foreach ($run in 1..$Repeats) {
     $folder = Join-Path $Output ('run-{0:D2}' -f $run)
@@ -22,6 +31,13 @@ foreach ($run in 1..$Repeats) {
         RedirectStandardError = "$folder/stderr.log"
     }
     $viewer = Start-Process @launch
+    if ($dumpTool) {
+        $dumps = Join-Path $folder 'dumps'
+        New-Item -ItemType Directory -Path $dumps | Out-Null
+        Start-Process -FilePath $dumpTool -WindowStyle Hidden -ArgumentList @(
+            '-accepteula', '-e', '-n', '1', $viewer.Id, ('"{0}"' -f $dumps)
+        ) -RedirectStandardOutput "$folder/procdump.log" -RedirectStandardError "$folder/procdump-error.log"
+    }
     $lastCpu = @{}
     $clock = [Diagnostics.Stopwatch]::StartNew()
     $deadline = [TimeSpan]::FromMinutes(15)
