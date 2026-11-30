@@ -20,6 +20,7 @@ use crate::{
 use glam::Mat3;
 
 mod shoulder_weights;
+mod functional_girdle;
 
 #[derive(Clone, Copy)]
 struct DirectionalPair {
@@ -545,6 +546,7 @@ pub struct ImportedRig {
     pose_scratch: Vec<f32>,
     palettes: Vec<Vec<JointTransform>>,
     authored_arcs: Option<AuthoredArcs>,
+    functional_girdle: Option<functional_girdle::FunctionalGirdle>,
     shoulder_weights_ms: Option<f64>,
     shoulder_motion: Vec<ShoulderMotion>,
     directional_pairs: Vec<DirectionalPair>,
@@ -1066,6 +1068,7 @@ impl ImportedRig {
             pose_scratch: Vec::new(),
             palettes,
             authored_arcs,
+            functional_girdle: None,
             shoulder_weights_ms: None,
             shoulder_motion: Vec::new(),
             directional_pairs: Vec::new(),
@@ -1104,6 +1107,9 @@ impl ImportedRig {
             quads: Vec::new(),
             body_faces: faces,
         };
+        if std::env::var("KAF_FUNCTIONAL_GIRDLE").is_ok_and(|mode| mode == "1") {
+            rig.functional_girdle = Some(functional_girdle::FunctionalGirdle::build(&rig, &surface)?);
+        }
         let directional = std::env::var("KTF_SKINNING_DIRECTIONAL").is_ok_and(|mode| mode == "1");
         if directional || std::env::var("KTF_SKINNING_WEIGHTS").is_ok_and(|mode| mode == "1") {
             let start = std::time::Instant::now();
@@ -1640,6 +1646,9 @@ impl ImportedRig {
         arms: [Option<usize>; 4],
         requested: &[Vec3],
     ) -> Option<Vec<Vec3>> {
+        if self.functional_girdle.as_ref().is_some_and(functional_girdle::FunctionalGirdle::enabled) {
+            return None;
+        }
         let mut result = None;
         for chain in arms.chunks_exact(2) {
             let (Some(upper), Some(elbow)) = (chain[0], chain[1]) else {
@@ -2535,6 +2544,12 @@ impl ImportedRig {
             }
         }
         self.pose_rotations.resize(self.nodes.len(), Quat::IDENTITY);
+        if let Some(girdle) = &mut self.functional_girdle {
+            girdle.reset();
+        }
+        let mut functional = self.functional_girdle.as_mut().filter(|girdle| {
+            clip.is_none() && motion.is_none() && girdle.enabled()
+        });
         let mut authored_arcs = self.authored_arcs.as_mut()
             .filter(|_| clip.is_none() && motion.is_none() && self.preserve_volume);
         for &id in &self.order {
@@ -2542,6 +2557,9 @@ impl ImportedRig {
             if let Some(euler) = offsets.get(id) {
                 let rad = *euler * (std::f32::consts::PI / 180.0);
                 local.rotation *= Quat::from_euler(EulerRot::XYZ, rad.x, rad.y, rad.z);
+            }
+            if let Some(girdle) = &mut functional {
+                girdle.joint(id, &self.worlds, &self.local, offsets, &mut local, self.world_units_per_ktf_unit);
             }
             let parent = self.nodes[id]
                 .parent
@@ -2640,6 +2658,9 @@ impl ImportedRig {
                 };
                 positions.push(self.normalize_point(world));
             }
+        }
+        if let Some(girdle) = &self.functional_girdle {
+            girdle.apply_attachments(&self.worlds, positions);
         }
     }
 }

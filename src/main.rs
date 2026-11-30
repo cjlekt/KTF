@@ -18,6 +18,7 @@ mod rig;
 mod sculpt;
 mod skin_optics;
 mod skeleton_diagnostics;
+mod shoulder_girdle;
 mod strain;
 mod tissue_solver;
 mod video_study;

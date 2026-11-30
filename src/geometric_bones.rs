@@ -23,6 +23,19 @@ pub(crate) struct Profile {
 }
 
 impl Profile {
+    pub(crate) fn read(
+        setting: &str,
+        default: fn() -> Self,
+    ) -> Result<Self, Box<dyn std::error::Error>> {
+        let profile = if let Some(path) = std::env::var_os(setting) {
+            serde_json::from_reader(std::fs::File::open(path)?)?
+        } else {
+            default()
+        };
+        profile.validate()?;
+        Ok(profile)
+    }
+
     pub(crate) fn scapula() -> Self {
         Self {
             vertices: vec![

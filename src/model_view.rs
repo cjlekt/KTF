@@ -1609,17 +1609,8 @@ impl Viewer {
         let Some(model) = &self.model else {
             return;
         };
-        let load = |setting, default: fn() -> crate::geometric_bones::Profile| -> Result<crate::geometric_bones::Profile, Box<dyn std::error::Error>> {
-            let profile = if let Some(path) = std::env::var_os(setting) {
-                serde_json::from_reader(std::fs::File::open(path)?)?
-            } else {
-                default()
-            };
-            profile.validate()?;
-            Ok(profile)
-        };
         use crate::geometric_bones::Profile;
-        match (load("KAF_SCAPULA_PROFILE", Profile::scapula), load("KAF_CLAVICLE_PROFILE", Profile::clavicle)) {
+        match (Profile::read("KAF_SCAPULA_PROFILE", Profile::scapula), Profile::read("KAF_CLAVICLE_PROFILE", Profile::clavicle)) {
             (Ok(scapula), Ok(clavicle)) => {
                 self.geometric_bones = model.rig.scapular_supports(&scapula);
                 self.geometric_bones.extend(model.rig.clavicular_supports(&clavicle));
@@ -1692,6 +1683,9 @@ impl eframe::App for Viewer {
                         ui.checkbox(&mut self.show_joint_axes, "Локальные оси X / Y / Z");
                         if ui.checkbox(&mut self.show_geometric_bones, "Костные опоры плечевого пояса").changed() {
                             load_geometric_bones = self.show_geometric_bones && self.geometric_bones.is_empty();
+                        }
+                        if let Some(strength) = model.rig.functional_girdle_strength() {
+                            changed |= ui.add(egui::Slider::new(strength, 0. ..=1.).text("Помощь плечевого пояса")).changed();
                         }
                     });
                     ui.strong(&model.rig.name);
@@ -2168,7 +2162,7 @@ impl eframe::App for Viewer {
                     }
                 }
                 for bone in &self.geometric_bones {
-                    let (origin, rotation) = model.rig.rigid_joint_frame(bone.anchor);
+                    let (origin, rotation) = model.rig.mesh_bone_frame(bone);
                     let posed = |index: usize| screen(origin + rotation * Vec3::from_array(bone.vertices[index]));
                     let color = if bone.quads.is_empty() { egui::Color32::from_rgb(252, 202, 110) }
                         else { egui::Color32::from_rgb(111, 241, 178) };

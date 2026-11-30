@@ -159,7 +159,7 @@ impl Audit {
                 let rig = model.rig.posed_joint_diagnostics();
                 let supports: Vec<_> = self.viewer.geometric_bones.iter().filter_map(|bone| {
                     let started = Instant::now();
-                    let (origin, rotation) = model.rig.rigid_joint_frame(bone.anchor);
+                    let (origin, rotation) = model.rig.mesh_bone_frame(bone);
                     let side = if bone.name.ends_with(".L") { 0 } else { 2 };
                     let shoulder = model.rig.joint_axes(model.arms[side]?)[0];
                     let closest = bone.closest(rotation.conjugate() * (shoulder - origin))?;
@@ -169,6 +169,7 @@ impl Audit {
                 }).collect();
                 let record = json!({"schema": 1, "frame": self.pose_index, "pose": pose.to_array(),
                     "surface": surface, "rig": rig, "mesh_bones": supports,
+                    "girdle": model.rig.girdle_metrics(),
                     "analysis_ms": started.elapsed().as_secs_f64() * 1000.});
                 writeln!(stream, "{record}").map_err(|e| e.to_string())?;
                 stream.flush().map_err(|e| e.to_string())?;

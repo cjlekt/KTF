@@ -51,6 +51,39 @@ pub(super) fn graph(surface: &Surface) -> Vec<Vec<(usize, f32)>> {
     neighbors
 }
 
+pub(super) fn surface_distances(
+    links: &[Vec<(usize, f32)>],
+    seeds: impl IntoIterator<Item = usize>,
+    allowed: impl Fn(usize) -> bool,
+    limit: f32,
+) -> Vec<f32> {
+    let mut distances = vec![f32::INFINITY; links.len()];
+    let mut pending = BinaryHeap::new();
+    for vertex in seeds {
+        distances[vertex] = 0.;
+        pending.push(Visit {
+            distance: 0.,
+            vertex,
+        });
+    }
+    while let Some(Visit { distance, vertex }) = pending.pop() {
+        if distance > distances[vertex] {
+            continue;
+        }
+        for &(other, cost) in &links[vertex] {
+            let next = distance + cost;
+            if next < limit && next < distances[other] && allowed(other) {
+                distances[other] = next;
+                pending.push(Visit {
+                    distance: next,
+                    vertex: other,
+                });
+            }
+        }
+    }
+    distances
+}
+
 pub(super) fn adjust(
     links: &[Vec<(usize, f32)>],
     points: &[Vec3],
@@ -79,32 +112,21 @@ pub(super) fn adjust(
         return original;
     }
     let limit = length * 0.45;
-    let mut distances = vec![f32::INFINITY; points.len()];
-    let mut pending = BinaryHeap::new();
-    for (i, (&point, &[upper, parent])) in points.iter().zip(group).enumerate() {
-        if upper > 0.05 && parent > 0.05 && point.distance(joint) < length * 0.65 {
-            distances[i] = 0.;
-            pending.push(Visit {
-                distance: 0.,
-                vertex: i,
+    let seeds =
+        points
+            .iter()
+            .zip(group)
+            .enumerate()
+            .filter_map(|(i, (&point, &[upper, parent]))| {
+                (upper > 0.05 && parent > 0.05 && point.distance(joint) < length * 0.65)
+                    .then_some(i)
             });
-        }
-    }
-    while let Some(Visit { distance, vertex }) = pending.pop() {
-        if distance > distances[vertex] {
-            continue;
-        }
-        for &(other, cost) in &links[vertex] {
-            let next = distance + cost;
-            if next < limit && next < distances[other] && group[other].iter().sum::<f32>() > 0.02 {
-                distances[other] = next;
-                pending.push(Visit {
-                    distance: next,
-                    vertex: other,
-                });
-            }
-        }
-    }
+    let distances = surface_distances(
+        links,
+        seeds,
+        |other| group[other].iter().sum::<f32>() > 0.02,
+        limit,
+    );
 
     let along = (joint - clavicle).dot(axis);
     let smooth = |t: f32| {
