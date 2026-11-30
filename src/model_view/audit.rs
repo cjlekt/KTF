@@ -361,6 +361,7 @@ impl Audit {
         }
         if !self.viewer.geometric_bones.is_empty() && matches!(self.pose_index, 0 | 34 | 80) {
             self.shots.push("support-rear");
+            self.shots.push("support-front");
         }
         self.shots.reverse();
         Ok(())
@@ -449,10 +450,10 @@ impl Audit {
         camera.zoom(320.);
         let (yaw, pitch) = match shot {
             "rear" => (std::f32::consts::PI, 0.05),
-            "support-rear" => {
+            "support-rear" | "support-front" => {
                 camera.target.y = 1.1;
                 camera.zoom(240.);
-                (std::f32::consts::PI, 0.05)
+                (if shot == "support-rear" { std::f32::consts::PI } else { 0. }, 0.05)
             }
             "side" => (std::f32::consts::FRAC_PI_2, 0.05),
             "angle45" => (std::f32::consts::FRAC_PI_4, 0.05),
@@ -481,7 +482,7 @@ impl Audit {
         self.viewer.show_polygon_strain = shot == "grid";
         self.viewer.show_joint_weights = shot == "weights";
         self.viewer.show_joint_axes = shot == "axes";
-        self.viewer.show_geometric_bones = shot == "support-rear";
+        self.viewer.show_geometric_bones = matches!(shot, "support-rear" | "support-front");
         self.viewer.polygon_layout = None;
         eframe::App::update(&mut self.viewer, ctx, frame);
         let name = format!("{:03}-{shot}", self.pose_index);
@@ -591,6 +592,10 @@ pub(crate) fn run(
                     if std::env::var_os("KAF_SCAPULA_PROFILE").is_none() {
                         serde_json::to_writer_pretty(fs::File::create(output.join("scapula-profile.json"))?,
                             &crate::geometric_bones::Profile::scapula())?;
+                    }
+                    if std::env::var_os("KAF_CLAVICLE_PROFILE").is_none() {
+                        serde_json::to_writer_pretty(fs::File::create(output.join("clavicle-profile.json"))?,
+                            &crate::geometric_bones::Profile::clavicle())?;
                     }
                 }
             }

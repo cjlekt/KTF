@@ -1609,18 +1609,22 @@ impl Viewer {
         let Some(model) = &self.model else {
             return;
         };
-        let load = || -> Result<crate::geometric_bones::Profile, Box<dyn std::error::Error>> {
-            let profile = if let Some(path) = std::env::var_os("KAF_SCAPULA_PROFILE") {
+        let load = |setting, default: fn() -> crate::geometric_bones::Profile| -> Result<crate::geometric_bones::Profile, Box<dyn std::error::Error>> {
+            let profile = if let Some(path) = std::env::var_os(setting) {
                 serde_json::from_reader(std::fs::File::open(path)?)?
             } else {
-                crate::geometric_bones::Profile::scapula()
+                default()
             };
             profile.validate()?;
             Ok(profile)
         };
-        match load() {
-            Ok(profile) => self.geometric_bones = model.rig.scapular_supports(&profile),
-            Err(error) => self.error = format!("Геометрия лопаток: {error}"),
+        use crate::geometric_bones::Profile;
+        match (load("KAF_SCAPULA_PROFILE", Profile::scapula), load("KAF_CLAVICLE_PROFILE", Profile::clavicle)) {
+            (Ok(scapula), Ok(clavicle)) => {
+                self.geometric_bones = model.rig.scapular_supports(&scapula);
+                self.geometric_bones.extend(model.rig.clavicular_supports(&clavicle));
+            }
+            (Err(error), _) | (_, Err(error)) => self.error = format!("Костные опоры: {error}"),
         }
     }
 }
@@ -2166,10 +2170,12 @@ impl eframe::App for Viewer {
                 for bone in &self.geometric_bones {
                     let (origin, rotation) = model.rig.rigid_joint_frame(bone.anchor);
                     let posed = |index: usize| screen(origin + rotation * Vec3::from_array(bone.vertices[index]));
+                    let color = if bone.quads.is_empty() { egui::Color32::from_rgb(252, 202, 110) }
+                        else { egui::Color32::from_rgb(111, 241, 178) };
                     for &[a, b] in &bone.edges {
                         if let Some((start, end)) = posed(a).zip(posed(b)) {
                             ui.painter().line_segment([start, end],
-                                egui::Stroke::new(1.6_f32, egui::Color32::from_rgb(252, 202, 110)));
+                                egui::Stroke::new(1.6_f32, color));
                         }
                     }
                 }

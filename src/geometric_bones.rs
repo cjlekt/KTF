@@ -16,6 +16,8 @@ pub(crate) struct Region {
 pub(crate) struct Profile {
     pub vertices: Vec<[f32; 3]>,
     pub triangles: Vec<[usize; 3]>,
+    #[serde(default)]
+    pub quads: Vec<[usize; 4]>,
     pub face_regions: Vec<usize>,
     pub regions: Vec<Region>,
 }
@@ -40,6 +42,7 @@ impl Profile {
                 .map(|i| [8, i, (i + 1) % 8])
                 .chain([[1, 9, 2], [1, 10, 9]])
                 .collect(),
+            quads: Vec::new(),
             face_regions: vec![0, 0, 0, 1, 1, 1, 1, 0, 2, 2],
             regions: [
                 ("spine", [1., 0.2, 0.], 0.65, 0.35),
@@ -60,11 +63,64 @@ impl Profile {
         }
     }
 
+    pub(crate) fn clavicle() -> Self {
+        let centers = [0., 0.091, 0.072, 0.01, -0.055, -0.043, 0.];
+        let vertices = centers
+            .iter()
+            .enumerate()
+            .flat_map(|(i, &curve)| {
+                let u = i as f32 / 6.;
+                let half = 0.055 - 0.018 * (std::f32::consts::PI * u).sin();
+                [
+                    [u, 0.07 * (std::f32::consts::PI * u).sin(), curve - half],
+                    [u, 0.07 * (std::f32::consts::PI * u).sin(), curve + half],
+                ]
+            })
+            .collect();
+        Self {
+            vertices,
+            triangles: Vec::new(),
+            quads: (0..6)
+                .map(|i| [2 * i, 2 * i + 1, 2 * i + 3, 2 * i + 2])
+                .collect(),
+            face_regions: vec![0, 0, 1, 1, 2, 2],
+            regions: ["sternal", "shaft", "acromial"]
+                .into_iter()
+                .enumerate()
+                .map(|(i, name)| Region {
+                    name: name.into(),
+                    influence_strength: 0.8,
+                    falloff: 0.16,
+                    direction: [1., 0., 0.],
+                    attachment: if i == 1 { 0.5 } else { 0.9 },
+                    rigidity: 1.,
+                    sliding: 0.,
+                })
+                .collect(),
+        }
+    }
+
+    fn triangulated(&self) -> impl Iterator<Item = ([usize; 3], usize)> + '_ {
+        self.triangles
+            .iter()
+            .copied()
+            .zip(self.face_regions.iter().copied())
+            .chain(
+                self.quads
+                    .iter()
+                    .zip(self.face_regions.iter().skip(self.triangles.len()))
+                    .flat_map(|(&[a, b, c, d], &region)| {
+                        [([a, b, c], region), ([a, c, d], region)]
+                    }),
+            )
+    }
+
     pub(crate) fn validate(&self) -> Result<(), &'static str> {
         if self.vertices.len() > 1024
             || self.triangles.len() > 2048
-            || self.triangles.is_empty()
-            || self.face_regions.len() != self.triangles.len()
+            || self.quads.len() > 1024
+            || self.face_regions.is_empty()
+            || self.face_regions.len() != self.triangles.len() + self.quads.len()
             || self
                 .vertices
                 .iter()
@@ -94,7 +150,7 @@ impl Profile {
                 return Err("Invalid geometric bone region parameters");
             }
         }
-        for &face in &self.triangles {
+        for (face, _) in self.triangulated() {
             let [a, b, c] = face.map(|i| self.vertices.get(i).copied().map(Vec3::from_array));
             let (Some(a), Some(b), Some(c)) = (a, b, c) else {
                 return Err("Geometric bone index outside its vertex array");
@@ -123,6 +179,7 @@ pub(crate) struct MeshBone {
     pub virtual_anchor: bool,
     pub vertices: Vec<[f32; 3]>,
     pub triangles: Vec<[usize; 3]>,
+    pub quads: Vec<[usize; 4]>,
     pub edges: Vec<[usize; 2]>,
     pub face_regions: Vec<usize>,
     pub region_area: Vec<f32>,
@@ -144,16 +201,29 @@ impl MeshBone {
             .iter()
             .map(|&p| transform(Vec3::from_array(p)))
             .collect();
-        let mut triangles = profile.triangles.clone();
+        let (mut triangles, face_regions): (Vec<_>, Vec<_>) = profile.triangulated().unzip();
+        let mut quads = profile.quads.clone();
+        if mirrored {
+            for q in &mut quads {
+                q.swap(1, 3);
+            }
+        }
         let mut edges = Vec::with_capacity(triangles.len() * 3);
         let mut region_area = vec![0.; profile.regions.len()];
-        for (face, &region) in triangles.iter_mut().zip(&profile.face_regions) {
+        for (index, (face, &region)) in triangles.iter_mut().zip(&face_regions).enumerate() {
             if mirrored {
                 face.swap(1, 2);
             }
             let [a, b, c] = face.map(|i| vertices[i]);
             region_area[region] += 0.5 * (b - a).cross(c - a).length();
-            for [a, b] in [[face[0], face[1]], [face[1], face[2]], [face[2], face[0]]] {
+            if index < profile.triangles.len() {
+                for [a, b] in [[face[0], face[1]], [face[1], face[2]], [face[2], face[0]]] {
+                    edges.push([a.min(b), a.max(b)]);
+                }
+            }
+        }
+        for &[a, b, c, d] in &quads {
+            for [a, b] in [[a, b], [b, c], [c, d], [d, a]] {
                 edges.push([a.min(b), a.max(b)]);
             }
         }
@@ -171,8 +241,9 @@ impl MeshBone {
             virtual_anchor,
             vertices: vertices.into_iter().map(|p| p.to_array()).collect(),
             triangles,
+            quads,
             edges,
-            face_regions: profile.face_regions.clone(),
+            face_regions,
             region_area,
             regions,
         }
@@ -224,5 +295,24 @@ mod tests {
         assert!(profile.validate().is_err());
         profile.triangles[8] = [0; 3];
         assert!(profile.validate().is_err());
+    }
+
+    #[test]
+    fn clavicle_keeps_six_quads_and_one_continuous_strip() {
+        let profile = Profile::clavicle();
+        profile.validate().unwrap();
+        let bone = MeshBone::new("clavicle", 1, false, &profile, |p| p, |d| d, false);
+        assert_eq!(
+            (
+                bone.vertices.len(),
+                bone.quads.len(),
+                bone.triangles.len(),
+                bone.edges.len()
+            ),
+            (14, 6, 12, 19)
+        );
+        assert_eq!(bone.face_regions, [0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2]);
+        let p = Vec3::new(0.5, 0.07, 0.01);
+        assert!(bone.closest(p).unwrap().distance < 1e-6);
     }
 }

@@ -1470,6 +1470,38 @@ impl ImportedRig {
         }).collect()
     }
 
+    pub(crate) fn clavicular_supports(
+        &self,
+        profile: &crate::geometric_bones::Profile,
+    ) -> Vec<crate::geometric_bones::MeshBone> {
+        use JointRole::*;
+        let map = self.retarget();
+        [("clavicle.L", LeftUpperArm), ("clavicle.R", RightUpperArm)]
+            .into_iter()
+            .filter_map(|(name, role)| {
+                let arm = map.joints[role as usize]?;
+                let clavicle = self.nodes[arm].parent?;
+                let label = self.nodes[clavicle].name.to_ascii_lowercase();
+                if !["shoulder", "clav", "collar"].iter().any(|key| label.contains(key)) {
+                    return None;
+                }
+                let local = map.rest_rotations[clavicle].conjugate();
+                let axis = local * (map.rest_points[arm] - map.rest_points[clavicle]);
+                let length = axis.length() / self.world_units_per_ktf_unit;
+                let x = axis.try_normalize()?;
+                let up = local * (map.basis * Vec3::Y);
+                let y = (up - x * up.dot(x)).normalize_or(x.any_orthonormal_vector());
+                let forward = local * (map.basis * Vec3::Z);
+                let z = x.cross(y);
+                let mirror = z.dot(forward) < 0.;
+                let basis = Mat3::from_cols(x, y, if mirror { -z } else { z });
+                Some(crate::geometric_bones::MeshBone::new(
+                    name, clavicle, false, profile, |v| basis * v * length, |v| basis * v, mirror,
+                ))
+            })
+            .collect()
+    }
+
     pub(crate) fn posed_joint_diagnostics(&self) -> serde_json::Value {
         use serde_json::json;
         let joints: Vec<_> = self.joint_ids.iter().map(|&id| {
