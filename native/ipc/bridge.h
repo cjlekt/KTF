@@ -47,6 +47,7 @@ typedef struct ktf_ipc_stats {
 
 KTF_IPC_API uint32_t ktf_ipc_version(void);
 KTF_IPC_API int32_t ktf_ipc_create(const ktf_ipc_geometry*, ktf_ipc_session**, char*, size_t);
+/* A session has one calling owner. Destroy only after any synchronous call returns. */
 KTF_IPC_API void ktf_ipc_destroy(ktf_ipc_session*);
 /* Caller owns the two XYZ buffers. Their memory is never retained by the library. */
 KTF_IPC_API int32_t ktf_ipc_advance(ktf_ipc_session*, const float*, float*, size_t,
@@ -60,7 +61,16 @@ KTF_IPC_API int32_t ktf_ipc_advance(ktf_ipc_session*, const float*, float*, size
 #define KTF_IPC_STREAM_CCD 16u
 #define KTF_IPC_PACKED_CCD 32u
 #define KTF_IPC_SWEPT_REFIT 64u
+#define KTF_IPC_PREFIX_CCD 128u
+#define KTF_IPC_REDUCED_DIRECTION 256u
+#define KTF_IPC_VERIFY_PREFIX 512u
 KTF_IPC_API uint32_t ktf_ipc_stage_g(void);
+typedef struct ktf_ipc_g2_metrics {
+    uint64_t full_dofs, min_reduced_dofs, peak_reduced_nnz;
+    uint64_t active_vertices, transition_vertices, passive_vertices;
+    uint64_t reduced_attempts, reduced_accepted, prefix_attempts, prefix_accepted;
+} ktf_ipc_g2_metrics;
+KTF_IPC_API int32_t ktf_ipc_get_g2_metrics(const ktf_ipc_session*, ktf_ipc_g2_metrics*);
 typedef int32_t (*ktf_ipc_cancel)(void*);
 typedef struct ktf_ipc_ccd_batch {
     uint64_t candidates, edge_edge, face_vertex, candidate_bytes;

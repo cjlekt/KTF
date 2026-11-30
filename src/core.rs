@@ -5,13 +5,28 @@ use std::{
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc::{self, Receiver, SyncSender, TryRecvError},
-        Arc, OnceLock,
+        Arc, Mutex, OnceLock,
     },
+    thread::JoinHandle,
     time::Instant,
 };
 
 static NEXT_SCENE: AtomicU64 = AtomicU64::new(1);
 static POOL: OnceLock<Option<rayon::ThreadPool>> = OnceLock::new();
+static RETIRED_WORKERS: Mutex<Vec<JoinHandle<()>>> = Mutex::new(Vec::new());
+
+pub(crate) fn finish_workers() -> Result<(), &'static str> {
+    // The event loop has returned and all app owners have closed their channels.
+    let workers = std::mem::take(&mut *RETIRED_WORKERS.lock().unwrap());
+    let mut failed = false;
+    for worker in workers {
+        failed |= worker.join().is_err();
+    }
+    if failed {
+        return Err("KTF physics worker panicked during shutdown");
+    }
+    Ok(())
+}
 
 pub(crate) struct Budget {
     pub rust: usize,
@@ -94,6 +109,7 @@ pub(crate) struct Owner<I, O> {
     command: SyncSender<(Revision, I)>,
     result: Receiver<(Revision, Reply<O>)>,
     cancel: Arc<AtomicBool>,
+    worker: Option<JoinHandle<()>>,
 }
 
 impl Core {
@@ -175,7 +191,7 @@ impl<I: Send + 'static, O: Send + 'static> Owner<I, O> {
         let (outbox, result) = mpsc::sync_channel(1);
         let cancel = Arc::new(AtomicBool::new(false));
         let stop = cancel.clone();
-        std::thread::Builder::new()
+        let worker = std::thread::Builder::new()
             .name(name.into())
             .spawn(move || {
                 while let Ok((revision, request)) = inbox.recv() {
@@ -201,6 +217,7 @@ impl<I: Send + 'static, O: Send + 'static> Owner<I, O> {
             command,
             result,
             cancel,
+            worker: Some(worker),
         })
     }
 
@@ -243,8 +260,15 @@ impl<I: Send + 'static, O: Send + 'static> Owner<I, O> {
 
 impl<I, O> Drop for Owner<I, O> {
     fn drop(&mut self) {
-        // The UI never joins a possibly stalled foreign call.
         self.cancel.store(true, Ordering::Release);
+        if let Some(worker) = self.worker.take() {
+            // KTF-RISK KTF-030: process shutdown can race the native backend's
+            // teardown. On model switch or window close the UI only cancels.
+            // The entry point joins after the event loop and receiver are gone.
+            let mut retired = RETIRED_WORKERS.lock().unwrap();
+            retired.retain(|worker| !worker.is_finished());
+            retired.push(worker);
+        }
     }
 }
 
@@ -264,6 +288,7 @@ mod tests {
             command,
             result,
             cancel: cancel.clone(),
+            worker: None,
         };
         let revision = core.submit(vec![Vec3::X]).unwrap();
         assert!(core.submit(vec![Vec3::Y]).is_err());
@@ -285,5 +310,38 @@ mod tests {
         assert!(matches!(core.poll(), Some(Err(ref e)) if e == "Physics owner stopped"));
         drop(core);
         assert!(cancel.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn closing_owner_cancels_in_flight_work_and_releases_native_owner() {
+        struct DropSignal(mpsc::Sender<()>);
+        impl Drop for DropSignal {
+            fn drop(&mut self) {
+                let _ = self.0.send(());
+            }
+        }
+        let (started, entered) = mpsc::channel();
+        let (exited, released) = mpsc::channel();
+        let signal = DropSignal(exited);
+        let mut owner = Owner::start(
+            "ktf-test-close",
+            eframe::egui::Context::default(),
+            move |_, (), stop| -> Reply<()> {
+                let _keep = &signal;
+                started.send(()).unwrap();
+                while !stop.load(Ordering::Acquire) {
+                    std::thread::yield_now();
+                }
+                Err("cancelled".into())
+            },
+        )
+        .unwrap();
+        owner.submit(()).unwrap();
+        entered
+            .recv_timeout(std::time::Duration::from_secs(3))
+            .unwrap();
+        drop(owner);
+        finish_workers().unwrap();
+        assert_eq!(released.try_recv(), Ok(()));
     }
 }

@@ -1,6 +1,8 @@
 #include "adaptive_broad.hpp"
+#include "reduced_direction.hpp"
 #include <ipc/candidates/candidates.hpp>
 #include <ipc/collision_mesh.hpp>
+#include <Eigen/Cholesky>
 #include <iostream>
 #include <set>
 #include <stdexcept>
@@ -49,11 +51,48 @@ void check_removed(const Candidates& stock, const std::set<Pair>& retained, Key 
         }
     }
 }
+
+void test_reduction()
+{
+    using Sparse = Eigen::SparseMatrix<double, Eigen::RowMajor>;
+    using Vector = Eigen::VectorXd;
+    constexpr int vertices = 24, dofs = 3 * vertices;
+    Sparse material(dofs, dofs), hessian(dofs, dofs);
+    std::vector<Eigen::Triplet<double>> edges;
+    for (int v = 0; v + 1 < vertices; ++v) {
+        edges.emplace_back(3 * v, 3 * (v + 1), -1.);
+        edges.emplace_back(3 * (v + 1), 3 * v, -1.);
+    }
+    material.setFromTriplets(edges.begin(), edges.end());
+    hessian.setIdentity();
+    ktf::ReducedDirection prototype;
+    ktf_ipc_g2_metrics metrics{};
+    metrics.min_reduced_dofs = dofs;
+    const Vector zeros = Vector::Zero(dofs);
+    Vector gradient = Vector::Constant(dofs, 5e-7), direction;
+    gradient[0] = 1.;
+    auto solve = [](const Sparse& a, const Vector& g, Vector& out) {
+        Eigen::MatrixXd dense(a);
+        out = dense.ldlt().solve(-g);
+    };
+    auto mark = [](auto visit) { visit(0); };
+    require(prototype.direction(hessian, material, gradient, zeros, zeros, zeros, zeros,
+        direction, metrics, mark, solve), "A valid reduced solution was rejected");
+    require(metrics.active_vertices == 1 && metrics.transition_vertices == 1
+        && metrics.passive_vertices == vertices - 2 && metrics.min_reduced_dofs < dofs,
+        "Invalid active / transition / passive partition");
+    for (int v = 4; v < vertices; v += 2) {
+        gradient[3 * v] = 0.04;
+    }
+    require(!prototype.direction(hessian, material, gradient, zeros, zeros, zeros, zeros,
+        direction, metrics, mark, solve), "Reduced direction bypassed the full residual test");
+}
 }
 
 int main()
 {
     try {
+        test_reduction();
         Eigen::MatrixXd start(6, 3);
         start << -1, -1, 0, 1, -1, 0, 0, 1, 0,
             -1, 0.38, 0.021, 1, 0.38, 0.019, 0, -1, 0.02;
@@ -117,6 +156,26 @@ int main()
             stream.release_packed();
             rejected += int(expected.size() - actual.size());
             confirmed_impacts += alpha < 1;
+        }
+        // Both cases traverse identical original coordinates in narrow phase.
+        // The second has its first impact outside the attempted prefix.
+        for (double end_z : {-0.02, -0.001}) {
+            Eigen::MatrixXd end = start;
+            end.bottomRows(3).col(2).setConstant(end_z);
+            ipc::Candidates all;
+            all.build(mesh, start, end, 0., &stock);
+            double full = all.compute_collision_free_stepsize(mesh, start, end, 0.);
+            const double horizon = 0.6;
+            Eigen::MatrixXd prefix = start + horizon * (end - start);
+            stream.build(start, prefix, mesh.edges(), mesh.faces(), 0.000102);
+            stream.collect_packed();
+            double limited = stream.packed_ccd(mesh, start, end, horizon);
+            stream.release_packed();
+            require((limited < horizon) == (full < horizon),
+                "Prefix CCD lost an impact or invented an accepted step");
+            if (full < horizon) {
+                require(std::abs(full - limited) <= 2e-6, "Prefix CCD changed the earlier TOI");
+            }
         }
         require(rejected > 0 && confirmed_impacts > 0, "Missing positive/negative CCD coverage");
         std::cout << "48 static sets, 50 swept sets, " << rejected

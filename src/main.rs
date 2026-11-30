@@ -4,6 +4,7 @@ mod camera;
 mod core;
 mod data;
 mod dynamic_normals;
+mod g2_gpu;
 mod imported_rig;
 mod ipc_contact;
 mod ipc_native;
@@ -20,7 +21,27 @@ mod tissue_solver;
 mod video_study;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let result = run();
+    let shutdown = core::finish_workers();
+    result?;
+    Ok(shutdown?)
+}
+
+fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut args = std::env::args_os().skip(1).peekable();
+    if args.next_if(|arg| arg == "--g2-aabb").is_some() {
+        let usage = "Usage: ktf --g2-aabb POSITIONS_F32 VERTICES OUTPUT_JSON";
+        let source = args.next().ok_or(usage)?;
+        let vertices = args
+            .next()
+            .and_then(|x| x.to_str()?.parse().ok())
+            .ok_or(usage)?;
+        let output = args.next().ok_or(usage)?;
+        if args.next().is_some() {
+            return Err(usage.into());
+        }
+        return g2_gpu::run(source.as_ref(), vertices, output.as_ref());
+    }
     if args.next_if(|arg| arg == "--editor-audit").is_some() {
         let usage = "Usage: ktf --editor-audit MODEL OUTPUT_DIRECTORY";
         let model = args.next().ok_or(usage)?;

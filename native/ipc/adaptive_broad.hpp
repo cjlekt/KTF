@@ -331,7 +331,7 @@ public:
     }
 
     double packed_ccd(const ipc::CollisionMesh& mesh, const Eigen::MatrixXd& start,
-                      const Eigen::MatrixXd& end)
+                      const Eigen::MatrixXd& end, double limit = 1.)
     {
         constexpr size_t chunk_size = 256;
         for (size_t kind = 0; kind < 2; ++kind) {
@@ -344,6 +344,7 @@ public:
             }
         }
         Stream state{mesh, start, end};
+        state.alpha.store(limit, std::memory_order_relaxed);
         tbb::parallel_for(size_t(0), packed_chunks.size(), [&](size_t index) {
             const auto& chunk = packed_chunks[index];
             for (size_t i = 0; i < chunk.size; ++i) {

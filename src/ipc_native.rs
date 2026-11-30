@@ -190,11 +190,29 @@ unsafe extern "C" fn is_cancelled(context: *mut c_void) -> i32 {
     i32::from(unsafe { &*context.cast::<AtomicBool>() }.load(Ordering::Acquire))
 }
 
+#[repr(C)]
+#[derive(Default, serde::Serialize)]
+struct G2Metrics {
+    full_dofs: u64,
+    min_reduced_dofs: u64,
+    peak_reduced_nnz: u64,
+    active_vertices: u64,
+    transition_vertices: u64,
+    passive_vertices: u64,
+    reduced_attempts: u64,
+    reduced_accepted: u64,
+    prefix_attempts: u64,
+    prefix_accepted: u64,
+}
+
+type ReadG2 = unsafe extern "C" fn(*const Session, *mut G2Metrics) -> i32;
+
 pub(crate) struct Native {
     handle: NonNull<Session>,
     destroy: Destroy,
     advance: Advance,
     advance_profiled: Option<AdvanceProfiled>,
+    read_g2: Option<ReadG2>,
     profiling: bool,
     flags: u32,
     cancel: Option<Arc<AtomicBool>>,
@@ -270,9 +288,24 @@ impl Native {
             | (u32::from(std::env::var_os("KTF_IPC_TEMPORAL").is_some()) << 3)
             | (u32::from(std::env::var_os("KTF_IPC_STREAM_CCD").is_some()) << 4)
             | (u32::from(std::env::var_os("KTF_IPC_PACKED_CCD").is_some()) << 5)
-            | (u32::from(std::env::var_os("KTF_IPC_SWEPT_REFIT").is_some()) << 6);
+            | (u32::from(std::env::var_os("KTF_IPC_SWEPT_REFIT").is_some()) << 6)
+            | (u32::from(std::env::var_os("KTF_IPC_PREFIX_CCD").is_some()) << 7)
+            | (u32::from(std::env::var_os("KTF_IPC_REDUCED_DIRECTION").is_some()) << 8)
+            | (u32::from(std::env::var_os("KTF_IPC_VERIFY_PREFIX").is_some()) << 9);
+        let read_g2 = unsafe {
+            library
+                .get::<ReadG2>(b"ktf_ipc_get_g2_metrics\0")
+                .ok()
+                .map(|symbol| *symbol)
+        };
         if flags & 48 == 48 {
             return Err("Choose one CCD candidate-storage mode".into());
+        }
+        if flags & 128 != 0 && flags & 32 == 0 {
+            return Err("Prefix CCD requires the compact candidate mode".into());
+        }
+        if flags & 512 != 0 && flags & 128 == 0 {
+            return Err("Prefix verification requires prefix CCD".into());
         }
         let adaptive_flags = flags & !3;
         if adaptive_flags != 0 {
@@ -335,6 +368,7 @@ impl Native {
             destroy,
             advance,
             advance_profiled,
+            read_g2,
             profiling,
             flags,
             cancel,
@@ -446,6 +480,14 @@ impl PoseBackend for Native {
             metrics["stage_g"]["stream_ccd"] = json!(self.flags & 16 != 0);
             metrics["stage_g"]["packed_ccd"] = json!(self.flags & 32 != 0);
             metrics["stage_g"]["swept_refit"] = json!(self.flags & 64 != 0);
+            if let Some(read_g2) = self.read_g2 {
+                let mut scalars = G2Metrics::default();
+                if unsafe { read_g2(self.handle.as_ptr(), &mut scalars) } == 0 {
+                    metrics["stage_g2"] = json!(scalars);
+                }
+            }
+            metrics["stage_g2"]["prefix_ccd"] = json!(self.flags & 128 != 0);
+            metrics["stage_g2"]["reduced_direction"] = json!(self.flags & 256 != 0);
         }
         Ok((output, status, metrics))
     }
@@ -453,6 +495,11 @@ impl PoseBackend for Native {
 
 impl Drop for Native {
     fn drop(&mut self) {
+        // Releasing the arena and DLL's last native session shares the same
+        // process-wide budget as creation and solve.
+        let _slot = COMPUTE
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         unsafe {
             (self.destroy)(self.handle.as_ptr());
         }

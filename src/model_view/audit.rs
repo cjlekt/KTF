@@ -16,6 +16,7 @@ struct Audit {
     activity: Option<fs::File>,
     right_arm_pose: Option<Vec3>,
     bimanual: bool,
+    close_during: Option<usize>,
     poses: Vec<(String, Vec3)>,
     pose_index: usize,
     warm_done: bool,
@@ -308,6 +309,22 @@ impl Audit {
             return Ok(());
         }
         if self.shots.is_empty() && !self.next_pose()? {
+            if self.close_during == Some(self.pose_index)
+                && self.waiting
+                && !self.pending_updates.is_empty()
+            {
+                fs::write(
+                    self.output.join("shutdown.json"),
+                    json!({
+                        "pending_pose": self.pose_index,
+                        "wait_ticks_ms": self.pending_updates,
+                    })
+                    .to_string(),
+                )
+                .map_err(|e| e.to_string())?;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                return Ok(());
+            }
             eframe::App::update(&mut self.viewer, ctx, frame);
             ctx.request_repaint_after(Duration::from_millis(16));
             return Ok(());
@@ -371,6 +388,13 @@ pub(crate) fn run(model: PathBuf, output: PathBuf) -> Result<(), Box<dyn std::er
     let views = fs::File::create(output.join("views.jsonl"))?;
     let activity = std::env::var_os("KTF_AUDIT_ACTIVITY").is_some();
     let bimanual = std::env::var_os("KTF_AUDIT_BIMANUAL").is_some();
+    let close_during = std::env::var("KTF_AUDIT_CLOSE_DURING")
+        .ok()
+        .map(|value| value.parse::<usize>())
+        .transpose()?;
+    if close_during.is_some_and(|index| index >= poses().len()) {
+        return Err("Invalid audit pose for shutdown".into());
+    }
     let coordinates = if activity || std::env::var_os("KTF_AUDIT_COORDS").is_some() {
         Some(fs::File::create(output.join("positions.f32"))?)
     } else {
@@ -406,6 +430,16 @@ pub(crate) fn run(model: PathBuf, output: PathBuf) -> Result<(), Box<dyn std::er
                     })
                     .collect();
                 fs::write(output.join("edges.u32"), bytemuck::cast_slice(&edges))?;
+                let triangles: Vec<_> = model
+                    .surface
+                    .body_faces
+                    .iter()
+                    .filter_map(|face| match &**face {
+                        [a, b, c] => Some([*a as u32, *b as u32, *c as u32]),
+                        _ => None,
+                    })
+                    .collect();
+                fs::write(output.join("faces.u32"), bytemuck::cast_slice(&triangles))?;
                 let contact_edges: Vec<_> = model
                     .leg_contact
                     .contact_edges
@@ -429,6 +463,7 @@ pub(crate) fn run(model: PathBuf, output: PathBuf) -> Result<(), Box<dyn std::er
                 activity,
                 right_arm_pose: None,
                 bimanual,
+                close_during,
                 poses: poses(),
                 pose_index: 0,
                 warm_done: false,

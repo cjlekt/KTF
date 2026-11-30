@@ -2,6 +2,7 @@
 #include "profile.hpp"
 
 #include "adaptive_broad.hpp"
+#include "reduced_direction.hpp"
 #include <ipc/candidates/candidates.hpp>
 #include <ipc/ipc.hpp>
 #include <ipc/potentials/barrier_potential.hpp>
@@ -111,6 +112,9 @@ struct LinearScratch {
 
     void solve(const Sparse& a, const VectorXd& gradient, VectorXd& direction, ktf::Profile& profile)
     {
+        // KTF-BUG KTF-033: reduced systems change dimension. Row-sliced
+        // multiplication writes into an already sized destination.
+        product.resize(a.rows());
         direction.setZero(gradient.size());
         const double tolerance = 0.02 * gradient.norm();
         residual = -gradient;
@@ -148,7 +152,7 @@ struct ktf_ipc_session {
     tbb::task_arena arena;
     Activity activity;
     ipc::LBVH broad;
-    ktf::AdaptiveBroad static_broad, swept_broad;
+    ktf::AdaptiveBroad static_broad, swept_broad, prefix_broad;
     ipc::CollisionMesh mesh;
     ipc::BarrierPotential barrier{activation_distance, 3500.0};
     ipc::FrictionPotential friction{0.001};
@@ -158,11 +162,14 @@ struct ktf_ipc_session {
     std::vector<Cell> cells;
     Sparse material, constant_hessian, correction, hessian;
     VectorXd anchor, inertia, last, previous, support, prediction, x, trial, delta, gradient, direction;
-    MatrixXd last_local, trial_local, motion, anchors;
+    MatrixXd last_local, trial_local, prefix_local, motion, anchors;
     Terms current, candidate;
     ipc::NormalCollisions last_contacts, final_contacts;
     ipc::TangentialCollisions tangential;
     LinearScratch linear;
+    LinearScratch coarse_linear;
+    ktf::ReducedDirection reduced;
+    ktf_ipc_g2_metrics g2{};
     std::vector<Triplet> triplets;
     std::vector<double> errors;
 
@@ -337,6 +344,9 @@ struct ktf_ipc_session {
         // The optional broad phase only rejects provably separated swept pairs.
         ipc::Candidates candidates;
         auto* data = profile.data;
+        if (data && data->ccd_batches >= std::size(data->batches)) {
+            throw std::runtime_error("IPC CCD profiling capacity exceeded");
+        }
         auto* batch = data ? &data->batches[data->ccd_batches] : nullptr;
         if (data) {
             batch->rss_before = ktf::peak_rss();
@@ -354,6 +364,64 @@ struct ktf_ipc_session {
             ktf::AdaptiveBroad* tree;
             ~Release() { if (tree) tree->release_packed(); }
         } release{packing ? &swept_broad : nullptr};
+        if (packing && (profile.flags & KTF_IPC_PREFIX_CCD)
+            && (trial_local - current.local).rowwise().squaredNorm().maxCoeff() > 0.09) {
+            ++g2.prefix_attempts;
+            // KTF-INVARIANT KTF-031: prefix boxes cover the original linear
+            // trajectory up to the trial horizon, with padding beyond Toolkit
+            // 1.6.1's effective CCD distance cap (1e-4 at dmin=0).
+            // Use original end positions in CCD and accept only a witnessed
+            // earlier impact. An empty/clear prefix cannot shorten a step.
+            constexpr double horizon = 0.8;
+            constexpr double padding = 1e-4 + 2 * ipc::TightInclusionCCD::DEFAULT_TOLERANCE;
+            Release release_prefix{&prefix_broad};
+            const auto tested = profile.time(ktf::broad, [&] {
+                prefix_local = current.local + horizon * (trial_local - current.local);
+                prefix_broad.can_vertices_collide = mesh.can_collide;
+                prefix_broad.build(current.local, prefix_local, mesh.edges(), mesh.faces(), padding);
+                return prefix_broad.collect_packed();
+            });
+            const double prefix_broad_ms = elapsed(started);
+            profile.check();
+            started = Clock::now();
+            const double toi = profile.time(ktf::ccd, [&] {
+                return prefix_broad.packed_ccd(mesh, current.local, trial_local, horizon);
+            });
+            if (toi < horizon && (profile.flags & KTF_IPC_VERIFY_PREFIX)) {
+                ipc::Candidates reference;
+                reference.build(mesh, current.local, trial_local, 0., &broad);
+                const double full = reference.compute_collision_free_stepsize(
+                    mesh, current.local, trial_local, 0.);
+                if (std::abs(full - toi) > 2e-6) {
+                    throw std::runtime_error("Prefix CCD differs from full sweep on the same input");
+                }
+            }
+            if (data) {
+                data->ccd_stencils += tested.ee + tested.vf;
+                data->peak_ccd_candidates = std::max(data->peak_ccd_candidates, tested.ee + tested.vf);
+                data->peak_candidate_bytes = std::max(data->peak_candidate_bytes, tested.bytes);
+                data->ccd_output_allocations += tested.growths;
+                const auto rss = ktf::peak_rss();
+                data->peak_rss_after_broad = std::max(data->peak_rss_after_broad, rss);
+                data->peak_rss_after_ccd = std::max(data->peak_rss_after_ccd, rss);
+                if (toi < horizon) {
+                    ++data->ccd_batches;
+                    batch->edge_edge = tested.ee;
+                    batch->face_vertex = tested.vf;
+                    batch->candidates = tested.ee + tested.vf;
+                    batch->candidate_bytes = tested.bytes;
+                    batch->broad_ms = prefix_broad_ms;
+                    batch->narrow_ms = elapsed(started);
+                    batch->alpha = toi;
+                    batch->rss_after_broad = batch->rss_after_narrow = rss;
+                }
+            }
+            if (toi < horizon) {
+                ++g2.prefix_accepted;
+                return toi;
+            }
+            started = Clock::now();
+        }
         ktf::AdaptiveBroad::PackedStats packed;
         profile.time(ktf::broad, [&] {
             if (packing || streaming) {
@@ -610,6 +678,11 @@ struct ktf_ipc_session {
 
     void advance(const float* input, float* output, ktf_ipc_stats& stats, ktf::Profile& profile)
     {
+        g2 = {};
+        g2.full_dofs = g2.min_reduced_dofs = dimension;
+        if (profile.flags & KTF_IPC_REDUCED_DIRECTION) {
+            reduced.begin_step();
+        }
         const auto started = Clock::now();
         auto clock = started;
         const auto triplet_capacity = triplets.capacity();
@@ -656,7 +729,28 @@ struct ktf_ipc_session {
             stats.derivative_ms += elapsed(clock);
             clock = Clock::now();
             const double slope = profile.time(ktf::linear, [&] {
-                linear.solve(hessian, gradient, direction, profile);
+                bool coarse = false;
+                if (profile.flags & KTF_IPC_REDUCED_DIRECTION) {
+                    auto contacts = [&](const auto& mark) {
+                        for (const auto* list : {&current.normal, &last_contacts}) {
+                            for (size_t i = 0; i < list->size(); ++i) {
+                                for (const auto id : (*list)[i].vertex_ids(mesh.edges(), mesh.faces())) {
+                                    if (id >= 0) {
+                                        mark(used[id]);
+                                    }
+                                }
+                            }
+                        }
+                    };
+                    coarse = reduced.direction(hessian, material, gradient, x, support, last,
+                        previous, direction, g2, contacts,
+                        [&](const Sparse& a, const VectorXd& b, VectorXd& d) {
+                            coarse_linear.solve(a, b, d, profile);
+                        });
+                }
+                if (!coarse) {
+                    linear.solve(hessian, gradient, direction, profile);
+                }
                 return gradient.dot(direction);
             });
             stats.linear_ms += elapsed(clock);
@@ -766,7 +860,17 @@ int32_t guarded(char* error, size_t size, F&& f) noexcept
 uint32_t ktf_ipc_version(void) { return KTF_IPC_ABI_VERSION; }
 uint32_t ktf_ipc_stage_g(void)
 {
-    return KTF_IPC_REFIT | KTF_IPC_TEMPORAL | KTF_IPC_STREAM_CCD | KTF_IPC_PACKED_CCD | KTF_IPC_SWEPT_REFIT;
+    return KTF_IPC_REFIT | KTF_IPC_TEMPORAL | KTF_IPC_STREAM_CCD | KTF_IPC_PACKED_CCD
+        | KTF_IPC_SWEPT_REFIT | KTF_IPC_PREFIX_CCD | KTF_IPC_REDUCED_DIRECTION | KTF_IPC_VERIFY_PREFIX;
+}
+
+int32_t ktf_ipc_get_g2_metrics(const ktf_ipc_session* session, ktf_ipc_g2_metrics* result)
+{
+    if (!session || !result) {
+        return 1;
+    }
+    *result = session->g2;
+    return 0;
 }
 
 int32_t ktf_ipc_create(const ktf_ipc_geometry* geometry, ktf_ipc_session** out, char* error, size_t size)

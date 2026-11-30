@@ -270,6 +270,35 @@ class NativeParity(unittest.TestCase):
                     np.testing.assert_allclose(trial.output, reference, rtol=3e-6, atol=3e-7)
                     self.assertFalse(ipc.has_intersections(mesh, trial.output.astype(float)))
 
+    def test_reduced_direction_uses_parallel_product_with_variable_dimension(self):
+        data = scene()
+        data["rest"] += [[float(i), 10., 10.] for i in range(7000)]
+        data["mobility"] += [1.] * 7000
+        data["links"] += [[i, i + 1] for i in range(6, 7005, 2)]
+        backend = self.backend(data, threads=4)
+        extensions = getattr(backend.dll, "ktf_ipc_stage_g", None)
+        if extensions is None or not extensions() & 256:
+            self.skipTest("requires the G2 reduced direction")
+        advance = backend.dll.ktf_ipc_advance_profiled
+        advance.argtypes = [c.c_void_p, F32, F32, c.c_size_t, c.POINTER(Stats), c.c_void_p,
+                            c.c_uint32, c.c_void_p, c.c_void_p, c.c_char_p, c.c_size_t]
+        count = c.c_uint64 * 10
+        stats = count()
+        read = backend.dll.ktf_ipc_get_g2_metrics
+        read.argtypes = [c.c_void_p, c.POINTER(count)]
+        target = np.asarray(data["rest"], dtype=np.float32)
+        target[3:6] += [.03, -.01, -.012]
+        backend.check(advance(
+            backend.handle, target.ctypes.data_as(F32), backend.output.ctypes.data_as(F32),
+            len(target), c.byref(Stats()), None, 256 | 2, None, None,
+            backend.error, len(backend.error),
+        ))
+        self.assertEqual(read(backend.handle, c.byref(stats)), 0)
+        self.assertGreater(stats[1], 8192)
+        self.assertLess(stats[1], stats[0])
+        self.assertGreater(stats[6], 0)
+        self.assertTrue(np.isfinite(backend.output).all())
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
