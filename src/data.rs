@@ -5,6 +5,21 @@ pub const ROWS: usize = 15;
 
 pub type Quad = [usize; 4];
 
+pub(crate) fn closest_on_face(p: Vec3, a: Vec3, b: Vec3, c: Vec3, n: Vec3) -> Vec3 {
+    let projected = p - n * (p - a).dot(n);
+    let mut closest = a;
+    let mut inside = true;
+    for (u, v) in [(a, b), (b, c), (c, a)] {
+        let edge = v - u;
+        inside &= edge.cross(projected - u).dot(n) >= 0.0;
+        let q = u + edge * ((p - u).dot(edge) / edge.length_squared().max(1e-12)).clamp(0.0, 1.0);
+        if q.distance_squared(p) < closest.distance_squared(p) {
+            closest = q;
+        }
+    }
+    if inside { projected } else { closest }
+}
+
 #[derive(Clone)]
 pub struct Surface {
     pub rest: Vec<Vec3>,

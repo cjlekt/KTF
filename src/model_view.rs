@@ -1,5 +1,5 @@
 use crate::{
-    body_mesh::BodyMesh, camera::Camera, data::Surface, imported_rig::ImportedRig, render,
+    body_mesh::BodyMesh, camera::Camera, data::{closest_on_face, Surface}, imported_rig::ImportedRig, render,
 };
 use eframe::{egui, egui_wgpu::RenderState};
 use glam::{Vec2, Vec3};
@@ -52,24 +52,6 @@ impl Contact {
     }
 }
 
-fn closest_on_face(p: Vec3, a: Vec3, b: Vec3, c: Vec3, n: Vec3) -> Vec3 {
-    let projected = p - n * (p - a).dot(n);
-    let mut closest = a;
-    let mut inside = true;
-    for (u, v) in [(a, b), (b, c), (c, a)] {
-        let edge = v - u;
-        inside &= edge.cross(projected - u).dot(n) >= 0.0;
-        let q = u + edge * ((p - u).dot(edge) / edge.length_squared().max(1e-12)).clamp(0.0, 1.0);
-        if q.distance_squared(p) < closest.distance_squared(p) {
-            closest = q;
-        }
-    }
-    if inside {
-        projected
-    } else {
-        closest
-    }
-}
 fn edges_cross_face(edge_face: [Vec3; 3], face: [Vec3; 3]) -> bool {
     let [a, b, c] = face;
     (0..3).any(|i| {
@@ -1374,6 +1356,8 @@ pub struct Viewer {
     show_polygon_strain: bool,
     show_joint_weights: bool,
     show_joint_axes: bool,
+    show_geometric_bones: bool,
+    geometric_bones: Vec<crate::geometric_bones::MeshBone>,
     weight_overlay_joint: Option<usize>,
     polygon_layout: Option<PolygonLayout>,
     error: String,
@@ -1418,6 +1402,8 @@ impl Viewer {
             show_polygon_strain: false,
             show_joint_weights: false,
             show_joint_axes: false,
+            show_geometric_bones: false,
+            geometric_bones: Vec::new(),
             weight_overlay_joint: None,
             polygon_layout: None,
             camera: Camera::for_body(),
@@ -1607,12 +1593,35 @@ impl Viewer {
         self.level = level;
         self.model = Some(model);
         self.error.clear();
+        self.geometric_bones.clear();
+        if self.show_geometric_bones || std::env::var_os("KAF_GEOMETRIC_BONES").is_some() {
+            self.load_geometric_bones();
+        }
         self.attach_core(ctx);
         let model = self.model.as_ref().unwrap();
         render::init(&self.renderer, &model.mesh.vertices, &model.mesh.indices);
         render::set_imported_materials(&self.renderer, &model.rig.appearance);
         self.polygon_layout = None;
         self.weight_overlay_joint = None;
+    }
+
+    fn load_geometric_bones(&mut self) {
+        let Some(model) = &self.model else {
+            return;
+        };
+        let load = || -> Result<crate::geometric_bones::Profile, Box<dyn std::error::Error>> {
+            let profile = if let Some(path) = std::env::var_os("KAF_SCAPULA_PROFILE") {
+                serde_json::from_reader(std::fs::File::open(path)?)?
+            } else {
+                crate::geometric_bones::Profile::scapula()
+            };
+            profile.validate()?;
+            Ok(profile)
+        };
+        match load() {
+            Ok(profile) => self.geometric_bones = model.rig.scapular_supports(&profile),
+            Err(error) => self.error = format!("Геометрия лопаток: {error}"),
+        }
     }
 }
 
@@ -1624,6 +1633,7 @@ impl eframe::App for Viewer {
         }
         let mut changed = false;
         let mut refresh_colors = false;
+        let mut load_geometric_bones = false;
         if let Some(reply) = self.core.as_mut().filter(|_| !self.audit_drives_core).and_then(|core| core.poll()) {
             match reply {
                 Ok(frame) => { self.publish_pose(frame); refresh_colors = true; }
@@ -1676,6 +1686,9 @@ impl eframe::App for Viewer {
                     ui.collapsing("Диагностика скиннинга", |ui| {
                         refresh_colors |= ui.checkbox(&mut self.show_joint_weights, "Веса выбранной кости").changed();
                         ui.checkbox(&mut self.show_joint_axes, "Локальные оси X / Y / Z");
+                        if ui.checkbox(&mut self.show_geometric_bones, "Костные опоры плечевого пояса").changed() {
+                            load_geometric_bones = self.show_geometric_bones && self.geometric_bones.is_empty();
+                        }
                     });
                     ui.strong(&model.rig.name);
                     if !model.rig.appearance.author_faces.is_empty() {
@@ -1849,6 +1862,9 @@ impl eframe::App for Viewer {
                     }
                 });
             });
+        if load_geometric_bones {
+            self.load_geometric_bones();
+        }
         egui::CentralPanel::default().show(ctx, |ui| {
             let Some(model) = &mut self.model else {
                 return;
@@ -2125,19 +2141,41 @@ impl eframe::App for Viewer {
                     },
                 },
             );
+            let m = self.camera.view_projection(rect.aspect_ratio());
+            let screen = |p: Vec3| {
+                let q = m * p.extend(1.);
+                (q.w > 0.).then(|| {
+                    let ndc = q.truncate() / q.w;
+                    egui::pos2(rect.center().x + rect.width() * ndc.x * 0.5,
+                        rect.center().y - rect.height() * ndc.y * 0.5)
+                })
+            };
+            if self.show_geometric_bones {
+                let shoulder_parents = [model.arms[0], model.arms[2]].map(|id| id.and_then(|j| model.rig.imported_joint_parent(j)));
+                for (joint, [a, b]) in model.rig.joint_ids.iter().copied().zip(model.rig.bones()) {
+                    let relevant = model.arms.contains(&Some(joint)) || self.geometric_bones.iter()
+                        .any(|bone| bone.anchor == joint)
+                        || shoulder_parents.contains(&Some(joint));
+                    if relevant {
+                        if let Some((start, end)) = screen(a).zip(screen(b)) {
+                            ui.painter().line_segment([start, end], egui::Stroke::new(2_f32, egui::Color32::LIGHT_BLUE));
+                            ui.painter().circle_filled(end, 3.5, egui::Color32::LIGHT_BLUE);
+                        }
+                    }
+                }
+                for bone in &self.geometric_bones {
+                    let (origin, rotation) = model.rig.rigid_joint_frame(bone.anchor);
+                    let posed = |index: usize| screen(origin + rotation * Vec3::from_array(bone.vertices[index]));
+                    for &[a, b] in &bone.edges {
+                        if let Some((start, end)) = posed(a).zip(posed(b)) {
+                            ui.painter().line_segment([start, end],
+                                egui::Stroke::new(1.6_f32, egui::Color32::from_rgb(252, 202, 110)));
+                        }
+                    }
+                }
+            }
             if let Some(joint) = model.joint.filter(|_| self.show_joint_axes) {
                 let [origin, x, y, z] = model.rig.joint_axes(joint);
-                let m = self.camera.view_projection(rect.aspect_ratio());
-                let screen = |p: Vec3| {
-                    let q = m * p.extend(1.);
-                    (q.w > 0.).then(|| {
-                        let ndc = q.truncate() / q.w;
-                        egui::pos2(
-                            rect.center().x + rect.width() * ndc.x * 0.5,
-                            rect.center().y - rect.height() * ndc.y * 0.5,
-                        )
-                    })
-                };
                 if let Some(start) = screen(origin) {
                     for (axis, name, color) in [
                         (x, "X", egui::Color32::LIGHT_RED),

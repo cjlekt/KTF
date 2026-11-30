@@ -1373,6 +1373,56 @@ impl ImportedRig {
         ]
     }
 
+    pub(crate) fn rigid_joint_frame(&self, joint: usize) -> (Vec3, Quat) {
+        let [origin, x, y, _] = self.joint_axes(joint);
+        let x = x.normalize_or(Vec3::X);
+        let y = (y - x * y.dot(x)).normalize_or(x.any_orthonormal_vector());
+        (origin, Quat::from_mat3(&Mat3::from_cols(x, y, x.cross(y))).normalize())
+    }
+
+    pub(crate) fn imported_joint_parent(&self, joint: usize) -> Option<usize> {
+        self.nodes[joint].parent
+    }
+
+    pub(crate) fn scapular_supports(
+        &self,
+        profile: &crate::geometric_bones::Profile,
+    ) -> Vec<crate::geometric_bones::MeshBone> {
+        use JointRole::*;
+        let map = self.retarget();
+        let Some((left, right)) = map.joints[LeftUpperArm as usize].zip(map.joints[RightUpperArm as usize]) else {
+            return Vec::new();
+        };
+        let left_point = self.normalize_point(map.rest_points[left]);
+        let right_point = self.normalize_point(map.rest_points[right]);
+        let width = left_point.distance(right_point);
+        if width < 1e-5 {
+            return Vec::new();
+        }
+        let middle = (left_point + right_point) * 0.5;
+        [("scapula.L", left), ("scapula.R", right)].into_iter().filter_map(|(name, arm)| {
+            let clavicle = self.nodes[arm].parent?;
+            let torso = self.nodes[clavicle].parent?;
+            let native = self.joint_ids.iter().copied().find(|&j| {
+                let label = self.nodes[j].name.to_ascii_lowercase();
+                let side = if arm == left { [".l", "_l", "left"] } else { [".r", "_r", "right"] };
+                (label.contains("scapula") || label.contains("shoulderblade"))
+                    && side.iter().any(|s| label.ends_with(s) || label.starts_with(s))
+            });
+            let anchor = native.unwrap_or(torso);
+            let pivot = self.normalize_point(map.rest_points[anchor]);
+            let inverse = map.rest_rotations[anchor].conjugate();
+            let side = if (self.normalize_point(map.rest_points[arm]) - middle).dot(map.basis * Vec3::X) >= 0. { 1. } else { -1. };
+            let transform = |v: Vec3| inverse * (map.basis * (v * Vec3::new(side, 1., 1.)));
+            // KTF-DESIGN KTF-041: the default support follows the thorax
+            // unless the imported rig already supplies a scapular joint.
+            Some(crate::geometric_bones::MeshBone::new(
+                name, anchor, native.is_none(), profile,
+                |v| inverse * (middle - pivot) + transform(v * width), transform, side < 0.,
+            ))
+        }).collect()
+    }
+
     pub(crate) fn posed_joint_diagnostics(&self) -> serde_json::Value {
         use serde_json::json;
         let joints: Vec<_> = self.joint_ids.iter().map(|&id| {

@@ -1,0 +1,228 @@
+use glam::Vec3;
+use serde::{Deserialize, Serialize};
+
+#[derive(Clone, Serialize, Deserialize)]
+pub(crate) struct Region {
+    pub name: String,
+    pub influence_strength: f32,
+    pub falloff: f32,
+    pub direction: [f32; 3],
+    pub attachment: f32,
+    pub rigidity: f32,
+    pub sliding: f32,
+}
+
+#[derive(Serialize, Deserialize)]
+pub(crate) struct Profile {
+    pub vertices: Vec<[f32; 3]>,
+    pub triangles: Vec<[usize; 3]>,
+    pub face_regions: Vec<usize>,
+    pub regions: Vec<Region>,
+}
+
+impl Profile {
+    pub(crate) fn scapula() -> Self {
+        Self {
+            vertices: vec![
+                [0.14, 0.01, -0.195], // superior angle
+                [0.26, 0.04, -0.175],
+                [0.44, 0.015, -0.100], // superior rim of glenoid
+                [0.45, -0.12, -0.112],
+                [0.34, -0.25, -0.15],
+                [0.20, -0.43, -0.165], // inferior angle
+                [0.13, -0.30, -0.202],
+                [0.12, -0.14, -0.206],
+                [0.24, -0.13, -0.238], // scapular spine
+                [0.51, 0.085, -0.105], // acromion
+                [0.48, 0.11, -0.137],
+            ],
+            triangles: (0..8)
+                .map(|i| [8, i, (i + 1) % 8])
+                .chain([[1, 9, 2], [1, 10, 9]])
+                .collect(),
+            face_regions: vec![0, 0, 0, 1, 1, 1, 1, 0, 2, 2],
+            regions: [
+                ("spine", [1., 0.2, 0.], 0.65, 0.35),
+                ("blade", [0., -1., 0.], 0.35, 0.70),
+                ("acromion", [1., 0., 0.], 0.85, 0.15),
+            ]
+            .into_iter()
+            .map(|(name, direction, attachment, sliding)| Region {
+                name: name.into(),
+                influence_strength: 1.,
+                falloff: 0.15,
+                direction,
+                attachment,
+                rigidity: 1.,
+                sliding,
+            })
+            .collect(),
+        }
+    }
+
+    pub(crate) fn validate(&self) -> Result<(), &'static str> {
+        if self.vertices.len() > 1024
+            || self.triangles.len() > 2048
+            || self.triangles.is_empty()
+            || self.face_regions.len() != self.triangles.len()
+            || self
+                .vertices
+                .iter()
+                .flatten()
+                .any(|value| !value.is_finite() || value.abs() > 2.)
+            || self.face_regions.iter().any(|&id| id >= self.regions.len())
+        {
+            return Err("Invalid geometric bone topology or coordinates");
+        }
+        for region in &self.regions {
+            if region.name.is_empty()
+                || !region.falloff.is_finite()
+                || region.falloff <= 0.
+                || !Vec3::from_array(region.direction)
+                    .length_squared()
+                    .is_finite()
+                || Vec3::from_array(region.direction).length_squared() < 1e-8
+                || [
+                    region.influence_strength,
+                    region.attachment,
+                    region.rigidity,
+                    region.sliding,
+                ]
+                .iter()
+                .any(|v| !(0. ..=1.).contains(v))
+            {
+                return Err("Invalid geometric bone region parameters");
+            }
+        }
+        for &face in &self.triangles {
+            let [a, b, c] = face.map(|i| self.vertices.get(i).copied().map(Vec3::from_array));
+            let (Some(a), Some(b), Some(c)) = (a, b, c) else {
+                return Err("Geometric bone index outside its vertex array");
+            };
+            if (b - a).cross(c - a).length_squared() < 1e-12 {
+                return Err("Geometric bone contains a degenerate triangle");
+            }
+        }
+        Ok(())
+    }
+}
+
+#[derive(Serialize)]
+pub(crate) struct SurfacePoint {
+    pub face: usize,
+    pub region: usize,
+    pub point: [f32; 3],
+    pub normal: [f32; 3],
+    pub distance: f32,
+}
+
+#[derive(Serialize)]
+pub(crate) struct MeshBone {
+    pub name: &'static str,
+    pub anchor: usize,
+    pub virtual_anchor: bool,
+    pub vertices: Vec<[f32; 3]>,
+    pub triangles: Vec<[usize; 3]>,
+    pub edges: Vec<[usize; 2]>,
+    pub face_regions: Vec<usize>,
+    pub region_area: Vec<f32>,
+    pub regions: Vec<Region>,
+}
+
+impl MeshBone {
+    pub(crate) fn new(
+        name: &'static str,
+        anchor: usize,
+        virtual_anchor: bool,
+        profile: &Profile,
+        transform: impl Fn(Vec3) -> Vec3,
+        direction: impl Fn(Vec3) -> Vec3,
+        mirrored: bool,
+    ) -> Self {
+        let vertices: Vec<_> = profile
+            .vertices
+            .iter()
+            .map(|&p| transform(Vec3::from_array(p)))
+            .collect();
+        let mut triangles = profile.triangles.clone();
+        let mut edges = Vec::with_capacity(triangles.len() * 3);
+        let mut region_area = vec![0.; profile.regions.len()];
+        for (face, &region) in triangles.iter_mut().zip(&profile.face_regions) {
+            if mirrored {
+                face.swap(1, 2);
+            }
+            let [a, b, c] = face.map(|i| vertices[i]);
+            region_area[region] += 0.5 * (b - a).cross(c - a).length();
+            for [a, b] in [[face[0], face[1]], [face[1], face[2]], [face[2], face[0]]] {
+                edges.push([a.min(b), a.max(b)]);
+            }
+        }
+        edges.sort_unstable();
+        edges.dedup();
+        let mut regions = profile.regions.clone();
+        for region in &mut regions {
+            region.direction = direction(Vec3::from_array(region.direction))
+                .normalize_or_zero()
+                .to_array();
+        }
+        Self {
+            name,
+            anchor,
+            virtual_anchor,
+            vertices: vertices.into_iter().map(|p| p.to_array()).collect(),
+            triangles,
+            edges,
+            face_regions: profile.face_regions.clone(),
+            region_area,
+            regions,
+        }
+    }
+
+    pub(crate) fn closest(&self, local: Vec3) -> Option<SurfacePoint> {
+        self.triangles
+            .iter()
+            .enumerate()
+            .filter_map(|(face, corners)| {
+                let [a, b, c] = corners.map(|index| Vec3::from_array(self.vertices[index]));
+                let normal = (b - a).cross(c - a).try_normalize()?;
+                let point = crate::data::closest_on_face(local, a, b, c, normal);
+                Some(SurfacePoint {
+                    face,
+                    region: self.face_regions[face],
+                    point: point.to_array(),
+                    normal: normal.to_array(),
+                    distance: point.distance(local),
+                })
+            })
+            .min_by(|a, b| a.distance.total_cmp(&b.distance))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn open_scapula_has_ten_faces_and_valid_nearest_surface() {
+        let profile = Profile::scapula();
+        profile.validate().unwrap();
+        let bone = MeshBone::new("left", 1, true, &profile, |p| p, |d| d, false);
+        assert_eq!(bone.triangles.len(), 10);
+        assert!(bone.region_area.iter().all(|&area| area > 0.));
+        let [a, b, c] = bone.triangles[4].map(|i| Vec3::from_array(bone.vertices[i]));
+        let p = (a + b + c) / 3.;
+        let hit = bone.closest(p).unwrap();
+        assert_eq!(hit.face, 4);
+        assert!(hit.distance < 1e-6);
+        assert!((Vec3::from_array(hit.normal).length() - 1.).abs() < 1e-6);
+    }
+
+    #[test]
+    fn invalid_indices_and_zero_area_are_rejected() {
+        let mut profile = Profile::scapula();
+        profile.triangles[8][0] = profile.vertices.len();
+        assert!(profile.validate().is_err());
+        profile.triangles[8] = [0; 3];
+        assert!(profile.validate().is_err());
+    }
+}

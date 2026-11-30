@@ -157,8 +157,19 @@ impl Audit {
                 let started = Instant::now();
                 let surface = probe.measure(self.pose_index, &self.skinned);
                 let rig = model.rig.posed_joint_diagnostics();
+                let supports: Vec<_> = self.viewer.geometric_bones.iter().filter_map(|bone| {
+                    let started = Instant::now();
+                    let (origin, rotation) = model.rig.rigid_joint_frame(bone.anchor);
+                    let side = if bone.name.ends_with(".L") { 0 } else { 2 };
+                    let shoulder = model.rig.joint_axes(model.arms[side]?)[0];
+                    let closest = bone.closest(rotation.conjugate() * (shoulder - origin))?;
+                    Some(json!({"bone": bone.name, "anchor": bone.anchor, "origin": origin.to_array(),
+                        "rotation": rotation.to_array(), "closest_local_to_joint": closest,
+                        "elapsed_ms": started.elapsed().as_secs_f64() * 1000.}))
+                }).collect();
                 let record = json!({"schema": 1, "frame": self.pose_index, "pose": pose.to_array(),
-                    "surface": surface, "rig": rig, "analysis_ms": started.elapsed().as_secs_f64() * 1000.});
+                    "surface": surface, "rig": rig, "mesh_bones": supports,
+                    "analysis_ms": started.elapsed().as_secs_f64() * 1000.});
                 writeln!(stream, "{record}").map_err(|e| e.to_string())?;
                 stream.flush().map_err(|e| e.to_string())?;
             }
@@ -348,6 +359,9 @@ impl Audit {
             self.shots.push("weights");
             self.shots.push("axes");
         }
+        if !self.viewer.geometric_bones.is_empty() && matches!(self.pose_index, 0 | 34 | 80) {
+            self.shots.push("support-rear");
+        }
         self.shots.reverse();
         Ok(())
     }
@@ -435,6 +449,11 @@ impl Audit {
         camera.zoom(320.);
         let (yaw, pitch) = match shot {
             "rear" => (std::f32::consts::PI, 0.05),
+            "support-rear" => {
+                camera.target.y = 1.1;
+                camera.zoom(240.);
+                (std::f32::consts::PI, 0.05)
+            }
             "side" => (std::f32::consts::FRAC_PI_2, 0.05),
             "angle45" => (std::f32::consts::FRAC_PI_4, 0.05),
             "contact" | "fold" | "grid" => {
@@ -462,6 +481,7 @@ impl Audit {
         self.viewer.show_polygon_strain = shot == "grid";
         self.viewer.show_joint_weights = shot == "weights";
         self.viewer.show_joint_axes = shot == "axes";
+        self.viewer.show_geometric_bones = shot == "support-rear";
         self.viewer.polygon_layout = None;
         eframe::App::update(&mut self.viewer, ctx, frame);
         let name = format!("{:03}-{shot}", self.pose_index);
@@ -562,6 +582,17 @@ pub(crate) fn run(
                     })
                     .collect();
                 fs::write(output.join("faces.u32"), bytemuck::cast_slice(&faces))?;
+                if std::env::var_os("KAF_GEOMETRIC_BONES").is_some() {
+                    if viewer.geometric_bones.is_empty() {
+                        return Err(format!("No shoulder mesh-bone supports: {}", viewer.error).into());
+                    }
+                    serde_json::to_writer(fs::File::create(output.join("bone-supports.json"))?,
+                        &viewer.geometric_bones)?;
+                    if std::env::var_os("KAF_SCAPULA_PROFILE").is_none() {
+                        serde_json::to_writer_pretty(fs::File::create(output.join("scapula-profile.json"))?,
+                            &crate::geometric_bones::Profile::scapula())?;
+                    }
+                }
             }
             let stages = if capture_stages {
                 if viewer.core.is_none() {

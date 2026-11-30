@@ -5,6 +5,7 @@ mod core;
 mod data;
 mod dynamic_normals;
 mod g2_gpu;
+mod geometric_bones;
 mod imported_rig;
 mod ipc_contact;
 mod ipc_native;
