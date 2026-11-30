@@ -18,6 +18,7 @@ struct Uniforms {
     options: [f32; 4],
     details: [f32; 4],
     backlight: [f32; 4],
+    display_style: [f32; 4],
 }
 
 #[repr(C)]
@@ -469,6 +470,7 @@ impl Default for SkinLighting {
 pub struct Display {
     pub grid: bool,
     pub body: bool,
+    pub opacity: f32,
     pub mask: bool,
     pub relief: bool,
     pub normal_map: bool,
@@ -590,6 +592,7 @@ impl egui_wgpu::CallbackTrait for DrawSurface {
                 u8::from(self.display.lighting.scattering) as f32,
             ],
             backlight: lamp.extend(self.display.lighting.intensity).to_array(),
+            display_style: [self.display.opacity, 0.0, 0.0, 0.0],
         };
         queue.write_buffer(&gpu.uniforms, 0, bytemuck::bytes_of(&uniforms));
         Vec::new()

@@ -4,6 +4,7 @@ struct Camera {
     options: vec4<f32>,
     details: vec4<f32>,
     backlight: vec4<f32>,
+    display_style: vec4<f32>,
 }
 
 @group(0) @binding(0) var<uniform> camera: Camera;
@@ -492,5 +493,13 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
     let encoded = select(1.055 * pow(linear, vec3(1.0 / 2.4)) - 0.055, linear * 12.92,
         linear <= vec3(0.0031308));
     if material.controls.x > 0.5 && opacity < material.pbr.w { discard; }
+    // Coverage transparency preserves depth ordering in the opaque surface pass.
+    if camera.display_style.x < 1.0 {
+        let pattern = array<u32, 16>(0, 8, 2, 10, 12, 4, 14, 6, 3, 11, 1, 9, 15, 7, 13, 5);
+        let sample_pos = vec2<u32>(in.clip.xy) % vec2<u32>(4u);
+        if camera.display_style.x <= (f32(pattern[sample_pos.y * 4u + sample_pos.x]) + 0.5) / 16.0 {
+            discard;
+        }
+    }
     return vec4(select(encoded, linear, camera.options.x > 0.5), 1.0);
 }

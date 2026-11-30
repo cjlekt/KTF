@@ -482,8 +482,11 @@ impl Audit {
         self.viewer.camera = camera;
         self.viewer.show_polygon_strain = shot == "grid";
         self.viewer.show_joint_weights = shot == "weights";
-        self.viewer.show_joint_axes = shot == "axes";
-        self.viewer.show_geometric_bones = matches!(shot, "support-rear" | "support-front");
+        let supports = matches!(shot, "support-rear" | "support-front");
+        self.viewer.skeleton.axes = shot == "axes";
+        self.viewer.skeleton.ordinary = self.viewer.skeleton.axes || supports;
+        self.viewer.skeleton.polygonal = supports;
+        self.viewer.skeleton.isolate = self.viewer.skeleton.axes;
         self.viewer.polygon_layout = None;
         eframe::App::update(&mut self.viewer, ctx, frame);
         let name = format!("{:03}-{shot}", self.pose_index);

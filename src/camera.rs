@@ -46,6 +46,11 @@ impl Camera {
         self.target += (up * delta.y - right * delta.x) * per_pixel;
     }
 
+    pub(crate) fn orient(&mut self, yaw: f32, pitch: f32) {
+        self.yaw = yaw;
+        self.pitch = pitch;
+    }
+
     pub fn orbit(&mut self, delta: Vec2) {
         self.yaw = (self.yaw - 0.009 * delta.x).rem_euclid(std::f32::consts::TAU);
         self.pitch = (self.pitch + 0.009 * delta.y).clamp(-1.45, 1.45);

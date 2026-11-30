@@ -2073,6 +2073,7 @@ impl Editor {
             }
         }
         let display = render::Display {
+                opacity: 1.0,
                 body,
                 grid: self.grid,
                 mask: body

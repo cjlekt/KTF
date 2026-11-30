@@ -307,6 +307,15 @@ pub(super) fn orthogonal_rotation(world: Mat4) -> Quat {
 }
 
 impl ImportedRig {
+    pub(crate) fn rebuild_functional_girdle(&mut self, surface: &Surface) -> Result<(), String> {
+        if std::env::var("KAF_FUNCTIONAL_GIRDLE").is_ok_and(|mode| mode == "1") {
+            let mut mode = FunctionalGirdle::build(self, surface)?;
+            if let Some(old) = &self.functional_girdle { mode.strength = old.strength; }
+            self.functional_girdle = Some(mode);
+        }
+        Ok(())
+    }
+
     pub(crate) fn functional_girdle_strength(&mut self) -> Option<&mut f32> {
         self.functional_girdle
             .as_mut()

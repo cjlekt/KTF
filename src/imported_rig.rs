@@ -566,6 +566,8 @@ pub struct ImportedRig {
     palettes: Vec<Vec<JointTransform>>,
     authored_arcs: Option<AuthoredArcs>,
     functional_girdle: Option<functional_girdle::FunctionalGirdle>,
+    pub(crate) bone_profiles: crate::geometric_bones::Profiles,
+    pub(crate) bone_profile_path: Option<std::path::PathBuf>,
     shoulder_weights_ms: Option<f64>,
     shoulder_motion: Vec<ShoulderMotion>,
     directional_pairs: Vec<DirectionalPair>,
@@ -652,7 +654,9 @@ impl ImportedRig {
     pub fn motion_sample() -> Result<(Self, Surface), String> {
         let file = gltf::Gltf::from_slice(include_bytes!("../assets/motion-sample.glb"))
             .map_err(|error| error.to_string())?;
-        Self::load_document(file, None, "KTF motion sample".into())
+        let (mut rig, surface) = Self::load_document(file, None, "KTF motion sample".into())?;
+        rig.rebuild_functional_girdle(&surface)?;
+        Ok((rig, surface))
     }
 
     pub fn load(path: &Path) -> Result<(Self, Surface), String> {
@@ -661,7 +665,7 @@ impl ImportedRig {
             .ok_or("Choose a .glb, .gltf or .fbx file.")?
             .to_string_lossy()
             .into_owned();
-        match path
+        let (mut rig, surface) = match path
             .extension()
             .and_then(|ext| ext.to_str())
             .map(str::to_ascii_lowercase)
@@ -673,7 +677,11 @@ impl ImportedRig {
                 with_converted_fbx(&path, |converted| Self::load_gltf(converted, filename))
             }
             _ => Err("Supported formats: .glb, .gltf, .fbx".into()),
-        }
+        }?;
+        rig.bone_profiles = crate::geometric_bones::read_for_model(path)?;
+        rig.bone_profile_path = Some(crate::geometric_bones::sidecar(path));
+        rig.rebuild_functional_girdle(&surface)?;
+        Ok((rig, surface))
     }
 
     fn load_gltf(path: &Path, name: String) -> Result<(Self, Surface), String> {
@@ -1094,6 +1102,8 @@ impl ImportedRig {
             palettes,
             authored_arcs,
             functional_girdle: None,
+            bone_profiles: Default::default(),
+            bone_profile_path: None,
             shoulder_weights_ms: None,
             shoulder_motion: Vec::new(),
             directional_pairs: Vec::new(),
@@ -1132,9 +1142,6 @@ impl ImportedRig {
             quads: Vec::new(),
             body_faces: faces,
         };
-        if std::env::var("KAF_FUNCTIONAL_GIRDLE").is_ok_and(|mode| mode == "1") {
-            rig.functional_girdle = Some(functional_girdle::FunctionalGirdle::build(&rig, &surface)?);
-        }
         let directional = std::env::var("KTF_SKINNING_DIRECTIONAL").is_ok_and(|mode| mode == "1");
         if directional || std::env::var("KTF_SKINNING_WEIGHTS").is_ok_and(|mode| mode == "1") {
             let start = std::time::Instant::now();
@@ -1458,10 +1465,6 @@ impl ImportedRig {
         (origin, Quat::from_mat3(&Mat3::from_cols(x, y, x.cross(y))).normalize())
     }
 
-    pub(crate) fn imported_joint_parent(&self, joint: usize) -> Option<usize> {
-        self.nodes[joint].parent
-    }
-
     pub(crate) fn scapular_supports(
         &self,
         profile: &crate::geometric_bones::Profile,
@@ -1479,6 +1482,7 @@ impl ImportedRig {
         }
         let middle = (left_point + right_point) * 0.5;
         [("scapula.L", left), ("scapula.R", right)].into_iter().filter_map(|(name, arm)| {
+            let profile = self.bone_profiles.get(name).unwrap_or(profile);
             let clavicle = self.nodes[arm].parent?;
             let torso = self.nodes[clavicle].parent?;
             let native = self.joint_ids.iter().copied().find(|&j| {
@@ -1510,6 +1514,7 @@ impl ImportedRig {
         [("clavicle.L", LeftUpperArm), ("clavicle.R", RightUpperArm)]
             .into_iter()
             .filter_map(|(name, role)| {
+                let profile = self.bone_profiles.get(name).unwrap_or(profile);
                 let arm = map.joints[role as usize]?;
                 let clavicle = self.nodes[arm].parent?;
                 let label = self.nodes[clavicle].name.to_ascii_lowercase();
@@ -1531,6 +1536,16 @@ impl ImportedRig {
                 ))
             })
             .collect()
+    }
+
+    pub(crate) fn display_joint_parents(&self) -> impl Iterator<Item = (usize, Option<usize>)> + '_ {
+        self.joint_ids.iter().copied().zip(self.joint_parents.iter().copied())
+    }
+
+    pub(crate) fn bone_bind_frames(&self) -> impl Fn(usize) -> Mat4 + '_ {
+        let map = self.retarget();
+        move |anchor| Mat4::from_rotation_translation(map.rest_rotations[anchor],
+            self.normalize_point(map.rest_points[anchor]))
     }
 
     pub(crate) fn posed_joint_diagnostics(&self) -> serde_json::Value {

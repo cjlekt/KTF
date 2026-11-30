@@ -1,4 +1,4 @@
-use glam::Vec3;
+use glam::{Mat4, Vec3};
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -12,7 +12,7 @@ pub(crate) struct Region {
     pub sliding: f32,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub(crate) struct Profile {
     pub vertices: Vec<[f32; 3]>,
     pub triangles: Vec<[usize; 3]>,
@@ -20,6 +20,41 @@ pub(crate) struct Profile {
     pub quads: Vec<[usize; 4]>,
     pub face_regions: Vec<usize>,
     pub regions: Vec<Region>,
+}
+
+pub(crate) type Profiles = std::collections::BTreeMap<String, Profile>;
+
+pub(crate) fn sidecar(model: &std::path::Path) -> std::path::PathBuf {
+    model.with_extension("ktf-bones.json")
+}
+
+pub(crate) fn read_for_model(model: &std::path::Path) -> Result<Profiles, String> {
+    let file = match std::fs::File::open(sidecar(model)) {
+        Ok(file) => file,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Profiles::new()),
+        Err(e) => return Err(e.to_string()),
+    };
+    let profiles: Profiles = serde_json::from_reader(file).map_err(|e| e.to_string())?;
+    for profile in profiles.values() { profile.validate().map_err(str::to_owned)?; }
+    Ok(profiles)
+}
+
+pub(crate) fn save_sidecar(path: &std::path::Path, profiles: &Profiles) -> Result<(), String> {
+    use std::{fs::OpenOptions, io::Write};
+    for profile in profiles.values() { profile.validate().map_err(str::to_owned)?; }
+    let temporary = path.with_extension(format!("json.{}.tmp", std::process::id()));
+    let mut file = OpenOptions::new().create_new(true).write(true).open(&temporary)
+        .map_err(|e| e.to_string())?;
+    let result = (|| -> Result<(), Box<dyn std::error::Error>> {
+        serde_json::to_writer_pretty(&mut file, profiles)?;
+        file.write_all(b"\n")?;
+        file.sync_all()?;
+        drop(file);
+        std::fs::rename(&temporary, path)?;
+        Ok(())
+    })();
+    if result.is_err() { let _ = std::fs::remove_file(&temporary); }
+    result.map_err(|e| e.to_string())
 }
 
 impl Profile {
@@ -197,6 +232,8 @@ pub(crate) struct MeshBone {
     pub face_regions: Vec<usize>,
     pub region_area: Vec<f32>,
     pub regions: Vec<Region>,
+    #[serde(skip)]
+    pub profile_to_local: Mat4,
 }
 
 impl MeshBone {
@@ -214,6 +251,13 @@ impl MeshBone {
             .iter()
             .map(|&p| transform(Vec3::from_array(p)))
             .collect();
+        let origin = transform(Vec3::ZERO);
+        let profile_to_local = Mat4::from_cols(
+            (transform(Vec3::X) - origin).extend(0.),
+            (transform(Vec3::Y) - origin).extend(0.),
+            (transform(Vec3::Z) - origin).extend(0.),
+            origin.extend(1.),
+        );
         let (mut triangles, face_regions): (Vec<_>, Vec<_>) = profile.triangulated().unzip();
         let mut quads = profile.quads.clone();
         if mirrored {
@@ -259,6 +303,7 @@ impl MeshBone {
             face_regions,
             region_area,
             regions,
+            profile_to_local,
         }
     }
 

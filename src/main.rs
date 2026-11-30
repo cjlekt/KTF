@@ -20,6 +20,7 @@ mod skin_optics;
 mod skeleton_diagnostics;
 mod shoulder_girdle;
 mod strain;
+mod surface_snap;
 mod tissue_solver;
 mod video_study;
 
@@ -93,6 +94,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut initial_model = args.peek().is_none().then(|| default_model.clone());
     let mut initial_study = None;
     let mut editor = false;
+    let mut bone_edit = false;
     if args.next_if(|arg| arg == "--prepare-video-study").is_some() {
         let usage = "Usage: ktf --prepare-video-study VIDEO FIRST_FRAME LAST_FRAME";
         let source = args.next().ok_or(usage)?;
@@ -133,9 +135,10 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             initial_study = Some(std::path::PathBuf::from(path));
             continue;
         }
-        if command != "--import" {
-            return Err("Usage: ktf [--rigged-demo | --import FILE] [--video-study STUDY_JSON] or ktf --strain-report DIRECTORY".into());
+        if command != "--import" && command != "--bone-edit" {
+            return Err("Usage: ktf [--rigged-demo | --import FILE | --bone-edit FILE] [--video-study STUDY_JSON] or ktf --strain-report DIRECTORY".into());
         }
+        bone_edit |= command == "--bone-edit";
         initial_model = Some(std::path::PathBuf::from(path));
     }
 
@@ -152,8 +155,12 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         options,
         Box::new(move |cc| {
             if initial_study.is_none() && !editor {
-                let viewer =
-                    model_view::Viewer::new(cc, initial_model.as_deref().unwrap_or(&default_model));
+                let model = initial_model.as_deref().unwrap_or(&default_model);
+                let viewer = if bone_edit {
+                    model_view::Viewer::new_bone_edit(cc, model)
+                } else {
+                    model_view::Viewer::new(cc, model)
+                };
                 return Ok(Box::new(viewer) as Box<dyn eframe::App>);
             }
             let mut editor = app::Editor::new(cc);

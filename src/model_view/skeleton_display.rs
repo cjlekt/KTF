@@ -1,0 +1,158 @@
+use eframe::egui::{self, Color32, Painter, Pos2, Rect, Stroke};
+use glam::{Mat4, Vec3};
+
+use crate::{camera::Camera, surface_snap::Index};
+
+#[derive(Clone, Copy)]
+pub(super) struct Settings {
+    pub ordinary: bool,
+    pub polygonal: bool,
+    pub in_front: bool,
+    pub opacity: f32,
+    pub pivots: bool,
+    pub axes: bool,
+    pub names: bool,
+    pub edges: bool,
+    pub vertices: bool,
+    pub isolate: bool,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            ordinary: true,
+            polygonal: true,
+            in_front: true,
+            opacity: 1.0,
+            pivots: true,
+            axes: false,
+            names: false,
+            edges: true,
+            vertices: true,
+            isolate: false,
+        }
+    }
+}
+
+impl Settings {
+    pub(super) fn panel(&mut self, ui: &mut egui::Ui) {
+        egui::CollapsingHeader::new("Skeleton Display")
+            .default_open(true)
+            .show(ui, |ui| {
+                ui.checkbox(&mut self.ordinary, "Обычные кости");
+                ui.checkbox(&mut self.polygonal, "Полигональные кости");
+                ui.checkbox(&mut self.in_front, "X-Ray / In Front");
+                ui.add(egui::Slider::new(&mut self.opacity, 0.0..=1.0).text("Непрозрачность тела"));
+                ui.horizontal_wrapped(|ui| {
+                    ui.checkbox(&mut self.pivots, "Суставы");
+                    ui.checkbox(&mut self.axes, "Оси XYZ");
+                    ui.checkbox(&mut self.names, "Названия");
+                    ui.checkbox(&mut self.edges, "Рёбра");
+                    ui.checkbox(&mut self.vertices, "Вершины");
+                });
+                ui.checkbox(&mut self.isolate, "Изолировать выделенную");
+            });
+    }
+}
+
+pub(super) const ACTIVE: Color32 = Color32::from_rgb(89, 245, 204);
+pub(super) const JOINT: Color32 = Color32::from_rgb(137, 191, 251);
+
+pub(super) fn visible(eye: Vec3, point: Vec3, depth: Option<&Index>) -> bool {
+    let displacement = point - eye;
+    let distance = displacement.length();
+    depth.is_none_or(|index| {
+        distance <= 0.002
+            || index
+                .ray(eye, displacement / distance, distance - 0.002, None)
+                .is_none()
+    })
+}
+
+pub(super) fn screen(matrix: Mat4, rect: Rect, point: Vec3) -> Option<Pos2> {
+    let q = matrix * point.extend(1.0);
+    (q.is_finite() && q.w > 0.0 && q.z >= 0.0 && q.z <= q.w).then(|| {
+        rect.center() + egui::vec2(rect.width() * q.x / q.w, -rect.height() * q.y / q.w) * 0.5
+    })
+}
+
+pub(super) struct Overlay<'a> {
+    painter: Painter,
+    rect: Rect,
+    matrix: Mat4,
+    eye: Vec3,
+    depth: Option<&'a Index>,
+}
+
+impl<'a> Overlay<'a> {
+    pub(super) fn new(
+        ui: &egui::Ui,
+        rect: Rect,
+        camera: &Camera,
+        depth: Option<&'a Index>,
+    ) -> Self {
+        Self {
+            painter: ui.painter().with_clip_rect(rect),
+            rect,
+            matrix: camera.view_projection(rect.aspect_ratio()),
+            eye: camera.position(),
+            depth,
+        }
+    }
+
+    pub(super) fn pick_point(&self, point: Vec3) -> Option<Pos2> {
+        screen(self.matrix, self.rect, point).filter(|_| visible(self.eye, point, self.depth))
+    }
+
+    pub(super) fn line(&self, a: Vec3, b: Vec3, width: f32, color: Color32) {
+        let project = |p| screen(self.matrix, self.rect, p);
+        let Some((start, end)) = project(a).zip(project(b)) else {
+            return;
+        };
+        let stroke = Stroke::new(width, color);
+        if self.depth.is_none() {
+            self.painter.line_segment([start, end], stroke);
+            return;
+        }
+        let count = (start.distance(end) / 5.0).ceil().clamp(1.0, 40.0) as usize;
+        for i in 0..count {
+            let from = i as f32 / count as f32;
+            let to = (i + 1) as f32 / count as f32;
+            if visible(self.eye, a.lerp(b, (from + to) * 0.5), self.depth) {
+                if let Some((p, q)) = project(a.lerp(b, from)).zip(project(a.lerp(b, to))) {
+                    self.painter.line_segment([p, q], stroke);
+                }
+            }
+        }
+    }
+
+    pub(super) fn point(&self, point: Vec3, radius: f32, color: Color32) {
+        if let Some(p) = self.pick_point(point) {
+            self.painter.circle_filled(p, radius, color);
+        }
+    }
+
+    pub(super) fn label(&self, origin: Vec3, name: &str, color: Color32) {
+        if let Some(p) = self.pick_point(origin) {
+            self.painter.text(
+                p + egui::vec2(4., -4.),
+                egui::Align2::LEFT_BOTTOM,
+                name,
+                egui::FontId::proportional(11.),
+                color,
+            );
+        }
+    }
+
+    pub(super) fn axes(&self, [point, x, y, z]: [Vec3; 4], length: f32) {
+        for (dir, axis, color) in [
+            (x, "X", Color32::LIGHT_RED),
+            (y, "Y", Color32::LIGHT_GREEN),
+            (z, "Z", Color32::LIGHT_BLUE),
+        ] {
+            let end = point + dir * length;
+            self.line(point, end, 1.4, color);
+            self.label(end, axis, color);
+        }
+    }
+}
