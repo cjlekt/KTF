@@ -235,6 +235,7 @@ struct Skin {
 struct AuthoredArcs {
     frames: Vec<Quat>,
     bind_rotations: Vec<Vec<Option<Quat>>>,
+    manual_lift: Option<Vec<Option<Quat>>>,
 }
 
 impl AuthoredArcs {
@@ -256,7 +257,25 @@ impl AuthoredArcs {
                 Some(frames[joint].normalize().conjugate() * q)
             }).collect()
         }).collect();
-        Self { frames, bind_rotations }
+        let manual_lift = std::env::var("KAF_MANUAL_TWIST_HISTORY").is_ok_and(|flag| flag == "1")
+            .then(|| vec![None; nodes.len()]);
+        Self { frames, bind_rotations, manual_lift }
+    }
+
+    fn observe(&mut self, joint: usize, current: Quat) -> Quat {
+        self.manual_lift.as_mut().map_or(current, |states| Self::lift(&mut states[joint], current))
+    }
+
+    fn lift(state: &mut Option<Quat>, current: Quat) -> Quat {
+        // KTF-DOC KTF-045: quaternion sign is state of a continuous gesture.
+        // A direct seek must clear that state before the first evaluation.
+        let continuous = if state.is_some_and(|previous| previous.dot(current) < 0.) {
+            -current
+        } else {
+            current
+        };
+        *state = Some(continuous);
+        continuous
     }
 }
 
@@ -624,6 +643,12 @@ impl Retarget {
 }
 
 impl ImportedRig {
+    pub(crate) fn clear_manual_arc_history(&mut self) {
+        if let Some(history) = self.authored_arcs.as_mut().and_then(|arcs| arcs.manual_lift.as_mut()) {
+            history.fill(None);
+        }
+    }
+
     pub fn motion_sample() -> Result<(Self, Surface), String> {
         let file = gltf::Gltf::from_slice(include_bytes!("../assets/motion-sample.glb"))
             .map_err(|error| error.to_string())?;
@@ -2544,6 +2569,9 @@ impl ImportedRig {
             }
         }
         self.pose_rotations.resize(self.nodes.len(), Quat::IDENTITY);
+        if clip.is_some() || motion.is_some() || !self.preserve_volume {
+            self.clear_manual_arc_history();
+        }
         if let Some(girdle) = &mut self.functional_girdle {
             girdle.reset();
         }
@@ -2567,7 +2595,8 @@ impl ImportedRig {
             self.pose_rotations[id] = local.rotation.normalize();
             if let Some(arcs) = &mut authored_arcs {
                 let parent = self.nodes[id].parent.map_or(Quat::IDENTITY, |id| arcs.frames[id]);
-                arcs.frames[id] = (parent * self.pose_rotations[id]).normalize();
+                let continuous = arcs.observe(id, self.pose_rotations[id]);
+                arcs.frames[id] = (parent * continuous).normalize();
             }
             self.worlds[id] = parent * local.matrix();
             if let Some((_, dy)) = drivers.iter().find(|(j, _)| *j == id) {
@@ -2693,6 +2722,19 @@ fn directional_weights_preserve_the_pair_and_use_quaternion_sign_invariant_chann
     assert!(measure(Quat::from_rotation_x(1.), Vec3::ZERO)[1] > 0.9 - 0.1);
     assert!(measure(Quat::IDENTITY, Vec3::Y)[2] > 0.95);
     assert!(measure(Quat::IDENTITY, Vec3::X)[3] > 0.95);
+}
+
+#[cfg(test)]
+#[test]
+fn manual_arc_lift_crosses_the_wrap_and_resets_for_a_direct_pose() {
+    let mut state = None;
+    let before = AuthoredArcs::lift(&mut state, Quat::from_rotation_y(179_f32.to_radians()));
+    let principal = Quat::from_rotation_y((-179_f32).to_radians());
+    let after = AuthoredArcs::lift(&mut state, principal);
+    assert!(before.dot(after) > 0.999);
+    assert!(after.dot(principal) < -0.999);
+    state = None;
+    assert_eq!(AuthoredArcs::lift(&mut state, principal), principal);
 }
 
 #[cfg(test)]

@@ -518,7 +518,11 @@ pub(crate) fn run(
     let bimanual = std::env::var_os("KTF_AUDIT_BIMANUAL").is_some();
     let axis_sweep = skinning_only && std::env::var_os("KTF_AUDIT_AXIS_SWEEP").is_some();
     let diagnostic_capture = skinning_only && std::env::var_os("KAF_SKELETON_DIAGNOSTICS").is_some();
-    let mut audit_poses = if axis_sweep { axis_poses() } else { poses() };
+    let wrapped_arc = skinning_only && std::env::var_os("KAF_AUDIT_WRAPPED_ARC").is_some();
+    let mut audit_poses = if wrapped_arc {
+        [0., 90., 150., 175., 179., 180., -179., -175., -150., -90., 0.]
+            .into_iter().map(|angle| ("wrap Y".into(), Vec3::Y * angle)).collect()
+    } else if axis_sweep { axis_poses() } else { poses() };
     if let Ok(value) = std::env::var("KTF_AUDIT_SINGLE_POSE") {
         let index = value.parse::<usize>()?;
         let selected = audit_poses
@@ -677,7 +681,7 @@ pub(crate) fn run(
                 stages,
                 right_arm_pose: None,
                 bimanual,
-                axis_sweep,
+                axis_sweep: axis_sweep || wrapped_arc,
                 skinned: Vec::new(),
                 diagnostics,
                 close_during,

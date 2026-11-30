@@ -1848,6 +1848,7 @@ impl eframe::App for Viewer {
                         }
                         if ui.add_enabled(!self.core_reset_pending, egui::Button::new("Сбросить позу")).clicked() {
                             model.offsets.fill(Vec3::ZERO);
+                            model.rig.clear_manual_arc_history();
                             if self.core.is_some() {
                                 // A reset is an ordered step even if another pose arrives before submission.
                                 self.core_reset_pending = true;
