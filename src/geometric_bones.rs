@@ -220,7 +220,7 @@ pub(crate) struct SurfacePoint {
     pub distance: f32,
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 pub(crate) struct MeshBone {
     pub name: &'static str,
     pub anchor: usize,

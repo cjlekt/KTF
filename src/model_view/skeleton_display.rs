@@ -3,7 +3,8 @@ use glam::{Mat4, Vec3};
 
 use crate::{camera::Camera, surface_snap::Index};
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
 pub(super) struct Settings {
     pub ordinary: bool,
     pub polygonal: bool,
@@ -14,6 +15,7 @@ pub(super) struct Settings {
     pub names: bool,
     pub edges: bool,
     pub vertices: bool,
+    pub faces: bool,
     pub isolate: bool,
 }
 
@@ -29,29 +31,29 @@ impl Default for Settings {
             names: false,
             edges: true,
             vertices: true,
+            faces: false,
             isolate: false,
         }
     }
 }
 
 impl Settings {
-    pub(super) fn panel(&mut self, ui: &mut egui::Ui) {
-        egui::CollapsingHeader::new("Skeleton Display")
-            .default_open(true)
-            .show(ui, |ui| {
-                ui.checkbox(&mut self.ordinary, "Обычные кости");
-                ui.checkbox(&mut self.polygonal, "Полигональные кости");
-                ui.checkbox(&mut self.in_front, "X-Ray / In Front");
-                ui.add(egui::Slider::new(&mut self.opacity, 0.0..=1.0).text("Непрозрачность тела"));
-                ui.horizontal_wrapped(|ui| {
-                    ui.checkbox(&mut self.pivots, "Суставы");
-                    ui.checkbox(&mut self.axes, "Оси XYZ");
-                    ui.checkbox(&mut self.names, "Названия");
-                    ui.checkbox(&mut self.edges, "Рёбра");
-                    ui.checkbox(&mut self.vertices, "Вершины");
-                });
-                ui.checkbox(&mut self.isolate, "Изолировать выделенную");
+    pub(super) fn panel(&mut self, ui: &mut egui::Ui, open: &mut bool) {
+        super::workspace::section(ui, open, "Отображение скелета", |ui| {
+            ui.checkbox(&mut self.ordinary, "Обычные кости");
+            ui.checkbox(&mut self.polygonal, "Полигональные кости");
+            ui.checkbox(&mut self.in_front, "X-Ray / In Front");
+            ui.add(egui::Slider::new(&mut self.opacity, 0.0..=1.0).text("Непрозрачность тела"));
+            ui.horizontal_wrapped(|ui| {
+                ui.checkbox(&mut self.pivots, "Суставы");
+                ui.checkbox(&mut self.axes, "Оси XYZ");
+                ui.checkbox(&mut self.names, "Названия");
+                ui.checkbox(&mut self.edges, "Рёбра");
+                ui.checkbox(&mut self.vertices, "Вершины");
+                ui.checkbox(&mut self.faces, "Грани");
             });
+            ui.checkbox(&mut self.isolate, "Изолировать выделенную");
+        });
     }
 }
 
@@ -80,7 +82,7 @@ pub(super) struct Overlay<'a> {
     painter: Painter,
     rect: Rect,
     matrix: Mat4,
-    eye: Vec3,
+    camera: &'a Camera,
     depth: Option<&'a Index>,
 }
 
@@ -88,20 +90,21 @@ impl<'a> Overlay<'a> {
     pub(super) fn new(
         ui: &egui::Ui,
         rect: Rect,
-        camera: &Camera,
+        camera: &'a Camera,
         depth: Option<&'a Index>,
     ) -> Self {
         Self {
             painter: ui.painter().with_clip_rect(rect),
             rect,
             matrix: camera.view_projection(rect.aspect_ratio()),
-            eye: camera.position(),
+            camera,
             depth,
         }
     }
 
     pub(super) fn pick_point(&self, point: Vec3) -> Option<Pos2> {
-        screen(self.matrix, self.rect, point).filter(|_| visible(self.eye, point, self.depth))
+        screen(self.matrix, self.rect, point)
+            .filter(|_| visible(self.camera.visibility_eye(point), point, self.depth))
     }
 
     pub(super) fn line(&self, a: Vec3, b: Vec3, width: f32, color: Color32) {
@@ -118,11 +121,27 @@ impl<'a> Overlay<'a> {
         for i in 0..count {
             let from = i as f32 / count as f32;
             let to = (i + 1) as f32 / count as f32;
-            if visible(self.eye, a.lerp(b, (from + to) * 0.5), self.depth) {
+            let point = a.lerp(b, (from + to) * 0.5);
+            if visible(self.camera.visibility_eye(point), point, self.depth) {
                 if let Some((p, q)) = project(a.lerp(b, from)).zip(project(a.lerp(b, to))) {
                     self.painter.line_segment([p, q], stroke);
                 }
             }
+        }
+    }
+
+    pub(super) fn face(&self, points: [Vec3; 3], fill: Color32) {
+        let center = points.iter().sum::<Vec3>() / 3.0;
+        if !visible(self.camera.visibility_eye(center), center, self.depth) {
+            return;
+        }
+        let screened: Option<Vec<_>> = points
+            .into_iter()
+            .map(|point| screen(self.matrix, self.rect, point))
+            .collect();
+        if let Some(points) = screened {
+            self.painter
+                .add(egui::Shape::convex_polygon(points, fill, Stroke::NONE));
         }
     }
 

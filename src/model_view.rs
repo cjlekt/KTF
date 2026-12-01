@@ -8,6 +8,8 @@ use std::path::Path;
 pub(crate) mod audit;
 mod bone_edit;
 mod skeleton_display;
+mod workspace;
+use workspace::{Layout, Workspace};
 
 fn arm_joints(rig: &ImportedRig) -> [Option<usize>; 4] {
     use crate::motion::JointRole::*;
@@ -1358,6 +1360,9 @@ pub struct Viewer {
     show_polygon_strain: bool,
     show_joint_weights: bool,
     skeleton: skeleton_display::Settings,
+    layout: Layout,
+    layout_saved: Layout,
+    layout_restore_pending: bool,
     skeleton_depth: Option<crate::surface_snap::Index>,
     skeleton_depth_dirty: bool,
     skeleton_part: Option<&'static str>,
@@ -1379,7 +1384,11 @@ impl Viewer {
 
     pub fn new_bone_edit(cc: &eframe::CreationContext<'_>, path: &Path) -> Self {
         let mut viewer = Self::new_with_skinning_audit(cc, path, true);
+        workspace::style(&cc.egui_ctx);
         viewer.bone_edit_startup = true;
+        viewer.layout_restore_pending = false;
+        viewer.layout.active = Workspace::Skeleton;
+        viewer.skeleton = viewer.layout.display;
         viewer.enter_bone_edit();
         if viewer.bone_editor.is_none() {
             viewer.skinning_audit = false;
@@ -1403,6 +1412,8 @@ impl Viewer {
             style.visuals.selection.bg_fill = egui::Color32::from_rgb(38, 103, 109);
             style.visuals.widgets.active.bg_fill = egui::Color32::from_rgb(45, 116, 118);
         });
+        let layout = Layout::load();
+        if !skinning_audit { workspace::style(&cc.egui_ctx); }
         let mut viewer = Self {
             core: None,
             core_dirty: false,
@@ -1421,6 +1432,9 @@ impl Viewer {
             show_polygon_strain: false,
             show_joint_weights: false,
             skeleton: Default::default(),
+            layout,
+            layout_saved: layout,
+            layout_restore_pending: true,
             skeleton_depth: None,
             skeleton_depth_dirty: true,
             skeleton_part: None,
@@ -1650,6 +1664,16 @@ impl Viewer {
         }
     }
 
+    fn persist_layout(&mut self, ctx: &egui::Context) {
+        if self.audit_drives_core || self.skinning_audit && !self.bone_edit_startup { return; }
+        self.layout.display = self.bone_editor.as_ref().filter(|editor| editor.active_mode)
+            .map_or(self.skeleton, |editor| editor.display);
+        if self.layout != self.layout_saved && !ctx.input(|i| i.pointer.any_down()) {
+            self.layout.store();
+            self.layout_saved = self.layout;
+        }
+    }
+
     fn enter_bone_edit(&mut self) {
         let Some(model) = &self.model else { return; };
         if self.bone_editor.is_none() {
@@ -1661,6 +1685,7 @@ impl Viewer {
         if let Some(editor) = &mut self.bone_editor {
             editor.active_mode = true;
             editor.display = self.skeleton;
+            self.layout.active = Workspace::Skeleton;
             editor.upload(&self.renderer);
         }
     }
@@ -1698,10 +1723,31 @@ impl Viewer {
 
 impl eframe::App for Viewer {
     fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
+        let keyboard_editor = self.bone_editor.as_ref().is_some_and(|editor| editor.active_mode);
+        if self.layout_restore_pending && self.model.is_some() && !self.skinning_audit {
+            self.layout_restore_pending = false;
+            self.skeleton = self.layout.display;
+            if self.layout.active == Workspace::Skeleton { self.enter_bone_edit(); }
+        }
+        if !self.skinning_audit || keyboard_editor {
+            let locked = self.bone_editor.as_ref().is_some_and(|editor| editor.active_mode && editor.has_draft())
+                || self.model.as_ref().is_some_and(|model| model.paint.stroke.is_some());
+            let wanted = self.layout.bar(ctx, self.model.is_some(), locked);
+            if wanted != self.layout.active {
+                if self.bone_editor.as_ref().is_some_and(|editor| editor.active_mode) {
+                    self.leave_bone_edit(ctx);
+                }
+                self.layout.active = wanted;
+                if wanted == Workspace::Skeleton { self.enter_bone_edit(); }
+            }
+        }
         if let Some(editor) = self.bone_editor.as_mut().filter(|e| e.active_mode) {
-            match editor.update(ctx) {
+            match editor.update(ctx, &mut self.layout) {
                 bone_edit::Outcome::Stay => {}
-                bone_edit::Outcome::Exit => self.leave_bone_edit(ctx),
+                bone_edit::Outcome::Exit => {
+                    self.leave_bone_edit(ctx);
+                    self.layout.active = Workspace::Model;
+                }
                 bone_edit::Outcome::Saved(profiles) => {
                     if let Some(model) = &mut self.model {
                         model.rig.bone_profiles = profiles;
@@ -1709,6 +1755,7 @@ impl eframe::App for Viewer {
                     }
                 }
             }
+            self.persist_layout(ctx);
             return;
         }
         if let Some(path) = ctx.input(|i| i.raw.dropped_files.iter().find_map(|f| f.path.clone())) {
@@ -1717,7 +1764,6 @@ impl eframe::App for Viewer {
         }
         let mut changed = false;
         let mut refresh_colors = false;
-        let mut enter_bone_edit = false;
         if let Some(reply) = self.core.as_mut().filter(|_| !self.audit_drives_core).and_then(|core| core.poll()) {
             match reply {
                 Ok(frame) => { self.publish_pose(frame); refresh_colors = true; }
@@ -1728,241 +1774,16 @@ impl eframe::App for Viewer {
                 }
             }
         }
-        egui::SidePanel::left("import_controls")
-            .default_width(304.0)
-            .show(ctx, |ui| {
-                egui::ScrollArea::vertical().show(ui, |ui| {
-                    ui.heading("Модель");
-                    egui::CollapsingHeader::new("Открыть другой файл")
-                        .default_open(self.model.is_none())
-                        .show(ui, |ui| {
-                            ui.label("Путь к FBX, GLB или glTF");
-                            ui.text_edit_singleline(&mut self.path);
-                            if ui.button("Открыть модель").clicked() {
-                                self.open(ctx);
-                            }
-                        });
-                    if self
-                        .model
-                        .as_ref()
-                        .is_some_and(|m| !m.rig.appearance.author_faces.is_empty())
-                    {
-                        ui.horizontal(|ui| {
-                            ui.label("Подразделение");
-                            for level in 0..=1 {
-                                if ui
-                                    .selectable_label(self.level == level, level.to_string())
-                                    .clicked()
-                                    && self.level != level
-                                {
-                                    self.load_level(ctx, level, true);
-                                }
-                            }
-                        });
-                    }
-                    if !self.error.is_empty() {
-                        ui.colored_label(egui::Color32::LIGHT_RED, &self.error);
-                    }
-                    let Some(model) = &mut self.model else {
-                        return;
-                    };
-                    ui.separator();
-                    enter_bone_edit = ui.button("Редактирование костных опор").clicked();
-                    self.skeleton.panel(ui);
-                    if self.skeleton.polygonal {
-                        egui::ComboBox::from_id_salt("display_bone_part")
-                            .selected_text(self.skeleton_part.unwrap_or("Обычная кость"))
-                            .show_ui(ui, |ui| {
-                                ui.selectable_value(&mut self.skeleton_part, None, "Обычная кость");
-                                for bone in &self.geometric_bones {
-                                    ui.selectable_value(&mut self.skeleton_part, Some(bone.name), bone.name);
-                                }
-                            });
-                    }
-                    ui.collapsing("Диагностика скиннинга", |ui| {
-                        refresh_colors |= ui.checkbox(&mut self.show_joint_weights, "Веса выбранной кости").changed();
-                        if let Some(strength) = model.rig.functional_girdle_strength() {
-                            changed |= ui.add(egui::Slider::new(strength, 0. ..=1.).text("Помощь плечевого пояса")).changed();
-                        }
-                    });
-                    ui.strong(&model.rig.name);
-                    if !model.rig.appearance.author_faces.is_empty() {
-                        let f = &model.rig.appearance.author_faces;
-                        let q = f.iter().filter(|v| v.len() == 4).count();
-                        ui.label(format!("Квадов: {q} · Других граней: {}", f.len() - q));
-                    } else {
-                        ui.label(format!(
-                            "Костей: {} · Треугольников: {}",
-                            model.rig.joint_ids.len(),
-                            model.surface.body_faces.len()
-                        ));
-                    }
-                    for warning in &model.rig.appearance.warnings {
-                        ui.label(warning);
-                    }
-                    ui.separator();
-                    refresh_colors |= ui
-                        .checkbox(&mut self.show_polygon_strain, "Деформация полигонов")
-                        .changed();
-                    if self.show_polygon_strain {
-                        ui.horizontal(|ui| {
-                            ui.colored_label(egui::Color32::LIGHT_BLUE, "Сжатие");
-                            ui.label("Без изменения");
-                            ui.colored_label(egui::Color32::LIGHT_RED, "Растяжение");
-                        });
-                    }
-                    ui.strong("Инструменты");
-                    ui.horizontal(|ui| {
-                        ui.selectable_value(&mut self.tool, TouchTool::Camera, "Обзор");
-                        ui.selectable_value(&mut self.tool, TouchTool::Pinch, "Щипок");
-                        ui.selectable_value(&mut self.tool, TouchTool::Press, "Нажать");
-                    });
-                    ui.selectable_value(&mut self.tool, TouchTool::Driver, "Driver-кисть");
-                    if self.tool == TouchTool::Driver {
-                        if model.paint.panel(ui) {
-                            if model.paint.relief {
-                                model.refresh_published_mesh();
-                                refresh_colors = true;
-                            } else {
-                                changed = true;
-                            }
-                        }
-                    }
-                    if matches!(self.tool, TouchTool::Pinch | TouchTool::Press) {
-                        ui.label("ЛКМ — воздействие, ПКМ — поворот");
-                        ui.add(egui::Slider::new(&mut self.radius, 0.08..=0.40).text("Радиус"));
-                    }
-                    if let Some(joint) = model.joint {
-                        let experimental_ipc = crate::ipc_contact::enabled();
-                        changed |= ui
-                            .checkbox(&mut model.rig.preserve_volume, "Сохранение объёма")
-                            .changed();
-                        let mut enabled = model.skin.is_some();
-                        if ui
-                            .checkbox(&mut enabled, "Складки кожи при сгибе")
-                            .changed()
-                        {
-                            model.set_skin(enabled);
-                            model.refresh_published_mesh();
-                            refresh_colors = true;
-                        }
-                        if model.breasts.iter().any(Option::is_some) {
-                            changed |= ui.add_enabled(!experimental_ipc,
-                                egui::Checkbox::new(&mut model.adaptive, "Адаптивные веса груди"))
-                                .changed();
-                            ui.horizontal(|ui| {
-                                ui.label("Грудь");
-                                for (name, id) in ["Правая", "Левая"].into_iter().zip(model.breasts)
-                                {
-                                    if ui
-                                        .add_enabled(
-                                            id.is_some(),
-                                            egui::Button::new(name).selected(model.joint == id),
-                                        )
-                                        .clicked()
-                                    {
-                                        model.joint = id;
-                                    }
-                                }
-                            });
-                        }
-                        for (side, ids) in [
-                            ("Левая рука", &model.arms[..2]),
-                            ("Правая рука", &model.arms[2..]),
-                        ] {
-                            ui.horizontal(|ui| {
-                                ui.label(side);
-                                for (label, &id) in ["Плечо", "Локоть"].into_iter().zip(ids)
-                                {
-                                    if ui
-                                        .add_enabled(
-                                            id.is_some(),
-                                            egui::Button::new(label).selected(model.joint == id),
-                                        )
-                                        .clicked()
-                                    {
-                                        model.joint = id;
-                                    }
-                                }
-                            });
-                        }
-                        changed |= ui
-                            .add(
-                                egui::Slider::new(&mut model.gravity.strength, 0.0..=1.0)
-                                    .text("Провисание груди"),
-                            )
-                            .changed();
-                        if model.gravity.weights.iter().any(|&w| w > 0.0) {
-                            changed |= ui
-                                .add_enabled(!experimental_ipc,
-                                    egui::Slider::new(
-                                        &mut model.leg_contact.chest_pressure,
-                                        0.0..=2.0,
-                                    )
-                                    .text("Податливость груди"),
-                                )
-                                .changed();
-                            ui.add_enabled_ui(!experimental_ipc, |ui| ui.horizontal(|ui| {
-                                ui.label("Отталкивание");
-                                for (value, label) in [(0.0, "0"), (0.2, "0,2"), (0.5, "0,5")] {
-                                    changed |= ui.selectable_value(&mut model.leg_contact.repulsion, value, label)
-                                        .on_hover_text("Сила дополнительной коррекции пересечений руки и груди")
-                                        .changed();
-                                }
-                            }));
-                            ui.checkbox(&mut self.show_chest_mask, "Показать маску груди");
-                        }
-                        if experimental_ipc {
-                            ui.label(model.leg_contact.ipc_status.borrow().as_str());
-                        }
-                        if model.leg_contact.contact_quality.get().crossings != 0 {
-                            ui.colored_label(egui::Color32::YELLOW, "Осталось пересечение руки и груди");
-                        }
-                        egui::ComboBox::from_label("Кость")
-                            .selected_text(model.rig.joint_label(model.joint.unwrap_or(joint)))
-                            .show_ui(ui, |ui| {
-                                for &id in &model.rig.joint_ids {
-                                    ui.selectable_value(
-                                        &mut model.joint,
-                                        Some(id),
-                                        model.rig.joint_label(id),
-                                    );
-                                }
-                            });
-                        let offset = &mut model.offsets[model.joint.unwrap()];
-                        for (axis, value) in [
-                            ("X", &mut offset.x),
-                            ("Y", &mut offset.y),
-                            ("Z", &mut offset.z),
-                        ] {
-                            changed |= ui
-                                .add(
-                                    egui::Slider::new(value, -180.0..=180.0)
-                                        .text(axis)
-                                        .suffix("°"),
-                                )
-                                .changed();
-                        }
-                        if ui.add_enabled(!self.core_reset_pending, egui::Button::new("Сбросить позу")).clicked() {
-                            model.offsets.fill(Vec3::ZERO);
-                            model.rig.clear_manual_arc_history();
-                            if self.core.is_some() {
-                                // A reset is an ordered step even if another pose arrives before submission.
-                                self.core_reset_pending = true;
-                                self.core_dirty = false;
-                                changed = false;
-                            } else {
-                                changed = true;
-                            }
-                        }
-                    }
-                });
-            });
-        if enter_bone_edit {
+        let panels = self.workspace_panels(ctx);
+        changed |= panels.pose;
+        refresh_colors |= panels.colors;
+        self.persist_layout(ctx);
+        if panels.edit {
             self.enter_bone_edit();
             ctx.request_repaint();
             return;
         }
+        let tool = if self.layout.active == Workspace::Tissue || self.skinning_audit { self.tool } else { TouchTool::Camera };
         egui::CentralPanel::default().show(ctx, |ui| {
             let Some(model) = &mut self.model else {
                 return;
@@ -1985,7 +1806,7 @@ impl eframe::App for Viewer {
                 self.camera.pan(delta, rect.height());
             }
             if response.dragged_by(egui::PointerButton::Secondary)
-                || (self.tool == TouchTool::Camera
+                || (tool == TouchTool::Camera
                     && response.dragged_by(egui::PointerButton::Primary))
             {
                 self.camera.orbit(delta);
@@ -2015,7 +1836,7 @@ impl eframe::App for Viewer {
                     i.pointer.interact_pos(),
                 )
             });
-            if self.tool == TouchTool::Driver {
+            if tool == TouchTool::Driver {
                 let escape = ctx.input(|i| i.key_pressed(egui::Key::Escape) || !i.focused);
                 let force = model.paint.read_pressure(ctx);
                 if settled && pressed && response.hovered() && model.paint.stroke.is_none() {
@@ -2059,7 +1880,7 @@ impl eframe::App for Viewer {
                 } else { model.finish_paint(false); }
                 changed = true;
             }
-            if matches!(self.tool, TouchTool::Pinch | TouchTool::Press)
+            if matches!(tool, TouchTool::Pinch | TouchTool::Press)
                 && pressed
                 && response.hovered()
                 && model.contact.is_none()
@@ -2079,7 +1900,7 @@ impl eframe::App for Viewer {
                 });
             }
             if let Some(c) = model.contact.as_mut().filter(|_| settled) {
-                if !held || self.tool == TouchTool::Camera {
+                if !held || tool == TouchTool::Camera {
                     c.grab = None;
                 }
                 if let Some(pos) = cursor {
@@ -2091,14 +1912,14 @@ impl eframe::App for Viewer {
                         ),
                         rect.aspect_ratio(),
                     );
-                    if matches!(self.tool, TouchTool::Pinch | TouchTool::Press)
+                    if matches!(tool, TouchTool::Pinch | TouchTool::Press)
                         && pressed
                         && response.hovered()
                     {
                         if let Some(hit) = c.sim.pick(eye, ray) {
                             c.origin = hit.point;
                             c.plane_normal = -ray;
-                            let grab = c.sim.grab(hit, self.radius, self.tool == TouchTool::Pinch);
+                            let grab = c.sim.grab(hit, self.radius, tool == TouchTool::Pinch);
                             c.grab = Some(grab);
                             c.active = true;
                         }
@@ -2110,7 +1931,7 @@ impl eframe::App for Viewer {
                             let offset = (p - c.origin).clamp_length_max(self.radius);
                             let slide = offset - g.normal * offset.dot(g.normal);
                             g.set_draw_direction(slide);
-                            g.target = match self.tool {
+                            g.target = match tool {
                                 TouchTool::Pinch => {
                                     c.origin + slide + g.normal * (0.04 + slide.length() * 0.65)
                                 }
@@ -2175,7 +1996,7 @@ impl eframe::App for Viewer {
                 }
             }
             let pending = model.skin.as_ref().is_some_and(|s| s.normals.pending);
-            if changed || refresh_colors || pending {
+            if changed || pending {
                 changed |= model.advance_skin(ctx.input(|i| i.stable_dt));
                 if model.skin.as_ref().is_some_and(|s| s.normals.pending) {
                     ctx.request_repaint();
@@ -2274,6 +2095,10 @@ impl eframe::App for Viewer {
                     let (origin, rotation) = model.rig.mesh_bone_frame(bone);
                     let point = |index: usize| origin + rotation * Vec3::from_array(bone.vertices[index]);
                     let color = if active { skeleton_display::ACTIVE } else { egui::Color32::GOLD };
+                    if display.faces {
+                        let fill = egui::Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 80);
+                        for &ids in &bone.triangles { overlay.face(ids.map(point), fill); }
+                    }
                     if display.edges {
                         for &[a, b] in &bone.edges { overlay.line(point(a), point(b), if active { 2.5 } else { 1.6 }, color); }
                     }
@@ -2286,7 +2111,7 @@ impl eframe::App for Viewer {
                     }
                 }
             }
-            if self.tool == TouchTool::Driver
+            if tool == TouchTool::Driver
                 && (response.hovered() || model.paint.stroke.is_some())
             {
                 if let Some(pos) = ctx.pointer_latest_pos().filter(|p| rect.contains(*p)) {

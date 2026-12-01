@@ -5,6 +5,11 @@ use glam::{Mat4, Quat, Vec2, Vec3};
 
 use super::skeleton_display::{self, Overlay, Settings};
 
+mod gizmo;
+mod interaction;
+
+use gizmo::Handle;
+
 use crate::{
     body_mesh::BodyMesh,
     camera::{plane_intersection, Camera},
@@ -71,7 +76,9 @@ struct Snap {
     preserve: bool,
 }
 
+#[derive(Clone)]
 struct Part {
+    id: String,
     bone: MeshBone,
     profile: Profile,
     to_world: Mat4,
@@ -80,7 +87,34 @@ struct Part {
     original: Option<Vec<Vec3>>,
 }
 
-type Snapshot = Vec<Vec<Vec3>>;
+#[derive(Clone)]
+struct Snapshot {
+    points: Vec<Vec<Vec3>>,
+    copies: Vec<Part>,
+}
+impl std::ops::Deref for Snapshot {
+    type Target = [Vec<Vec3>];
+    fn deref(&self) -> &Self::Target {
+        &self.points
+    }
+}
+#[cfg(test)]
+impl PartialEq for Snapshot {
+    fn eq(&self, other: &Self) -> bool {
+        self.points == other.points
+            && self
+                .copies
+                .iter()
+                .map(|part| &part.id)
+                .eq(other.copies.iter().map(|part| &part.id))
+    }
+}
+#[cfg(test)]
+impl std::fmt::Debug for Snapshot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.points.fmt(f)
+    }
+}
 
 struct Gesture {
     before: Snapshot,
@@ -88,9 +122,12 @@ struct Gesture {
     start: Pos2,
     transform: Transform,
     axis: Option<Axis>,
-    patch: Option<Patch>,
+    plane: Option<Axis>,
+    number: String,
+    duplicate_move: bool,
+    patches: Vec<Option<Patch>>,
     button_drag: bool,
-    last_query: Option<(Pos2, Option<Axis>, bool)>,
+    last_query: Option<(Pos2, Option<Axis>, Option<Axis>, bool, bool, Option<f32>)>,
 }
 
 pub(super) struct Editor {
@@ -98,6 +135,8 @@ pub(super) struct Editor {
     pub(super) display: Settings,
     rest_joints: Vec<([Vec3; 4], Vec3, String, usize)>,
     local_axes: bool,
+    bone_pivot: bool,
+    show_gizmo: bool,
     parts: Vec<Part>,
     rest: BodyMesh,
     path: PathBuf,
@@ -107,7 +146,13 @@ pub(super) struct Editor {
     redo: Vec<Snapshot>,
     gesture: Option<Gesture>,
     active: usize,
+    built_in_count: usize,
+    objects: Vec<bool>,
+    edit_element: Element,
+    box_select: bool,
+    drag_box: Option<Pos2>,
     selected: Vec<bool>,
+    marked: Vec<usize>,
     element: Element,
     tool: Transform,
     snap: Snap,
@@ -133,7 +178,7 @@ impl Editor {
         let clavicles =
             Profile::read("KAF_CLAVICLE_PROFILE", Profile::clavicle).map_err(|e| e.to_string())?;
         let bind_frame = rig.bone_bind_frames();
-        let parts: Vec<_> = rig
+        let mut parts: Vec<_> = rig
             .clavicular_supports(&clavicles)
             .into_iter()
             .chain(rig.scapular_supports(&blades))
@@ -162,6 +207,7 @@ impl Editor {
                         .collect()
                 });
                 Part {
+                    id: bone.name.to_owned(),
                     bone,
                     profile,
                     to_world,
@@ -171,11 +217,48 @@ impl Editor {
                 }
             })
             .collect();
-        let first = parts
-            .first()
-            .ok_or("В модели нет распознанных костных опор.")?;
-        let selected = vec![false; first.points.len()];
-        let saved = parts.iter().map(|p| p.points.clone()).collect();
+        let built_in_count = parts.len();
+        if built_in_count == 0 {
+            return Err("В модели нет распознанных костных опор.".into());
+        }
+        for (id, profile) in &rig.bone_profiles {
+            if parts.len() >= built_in_count + 64 {
+                break;
+            }
+            let Some((source, _)) = copy_id(id) else {
+                continue;
+            };
+            let Some(part) = parts[..built_in_count]
+                .iter()
+                .find(|part| part.id == source)
+            else {
+                continue;
+            };
+            // Copies have the same topology and anchor as their source; only their shape is stored.
+            if profile.quads != part.profile.quads
+                || profile.triangles != part.profile.triangles
+                || profile.vertices.len() != part.points.len()
+            {
+                continue;
+            }
+            let mut part = part.clone();
+            part.id.clone_from(id);
+            part.points = profile
+                .vertices
+                .iter()
+                .map(|&point| part.to_world.transform_point3(Vec3::from(point)))
+                .collect();
+            part.profile = profile.clone();
+            part.original = Some(part.points.clone());
+            parts.push(part);
+        }
+        let selected = vec![false; parts[0].points.len()];
+        let saved = Snapshot {
+            points: parts.iter().map(|p| p.points.clone()).collect(),
+            copies: parts[built_in_count..].to_vec(),
+        };
+        let mut objects = vec![false; parts.len()];
+        objects[0] = true;
         let mask = vec![0.; body.rest.len()];
         let mut rest = BodyMesh::new(body, &mask);
         rest.set_imported_uv(&rig.appearance.face_uv);
@@ -217,6 +300,8 @@ impl Editor {
             display: Settings::default(),
             rest_joints,
             local_axes: false,
+            bone_pivot: false,
+            show_gizmo: false,
             parts,
             rest,
             path,
@@ -226,7 +311,13 @@ impl Editor {
             redo: Vec::new(),
             gesture: None,
             active: 0,
+            built_in_count,
+            objects,
+            edit_element: Element::Vertex,
+            box_select: false,
+            drag_box: None,
             selected,
+            marked: Vec::new(),
             element: Element::Bone,
             tool: Transform::Move,
             snap: Snap {
@@ -257,15 +348,43 @@ impl Editor {
     }
 
     fn snapshot(&self) -> Snapshot {
-        self.parts.iter().map(|p| p.points.clone()).collect()
+        Snapshot {
+            points: self.parts.iter().map(|p| p.points.clone()).collect(),
+            copies: self.parts[self.built_in_count..].to_vec(),
+        }
     }
+
     fn restore(&mut self, state: Snapshot) {
-        for (part, points) in self.parts.iter_mut().zip(state) {
+        let topology_changed = !self.parts[self.built_in_count..]
+            .iter()
+            .map(|p| &p.id)
+            .eq(state.copies.iter().map(|p| &p.id));
+        if topology_changed {
+            self.parts.truncate(self.built_in_count);
+            self.parts.extend(state.copies);
+            self.objects.resize(self.parts.len(), false);
+            self.select_part(self.active.min(self.parts.len() - 1));
+        }
+        for (part, points) in self.parts.iter_mut().zip(state.points) {
             part.points = points;
         }
     }
+
+    fn matches_snapshot(&self, state: &Snapshot) -> bool {
+        self.parts.len() == state.len()
+            && self.parts[self.built_in_count..]
+                .iter()
+                .map(|p| &p.id)
+                .eq(state.copies.iter().map(|p| &p.id))
+            && self
+                .parts
+                .iter()
+                .zip(state.iter())
+                .all(|(p, old)| p.points == *old)
+    }
+
     fn commit(&mut self, before: Snapshot) {
-        if self.parts.iter().zip(&before).all(|(p, a)| p.points == *a) {
+        if self.matches_snapshot(&before) {
             return;
         }
         if self.undo.len() == 32 {
@@ -290,16 +409,27 @@ impl Editor {
             self.restore(old);
         }
     }
-    fn dirty(&self) -> bool {
-        self.parts
-            .iter()
-            .zip(&self.saved)
-            .any(|(p, old)| p.points != *old)
+    pub(super) fn has_draft(&self) -> bool {
+        self.gesture.is_some() || self.dirty()
     }
+
+    fn dirty(&self) -> bool {
+        !self.matches_snapshot(&self.saved)
+    }
+
     fn save(&mut self) -> Result<Profiles, String> {
         let mut profiles = self.profiles.clone();
-        for (part, saved) in self.parts.iter().zip(&self.saved) {
-            if part.points == *saved {
+        profiles.retain(|id, _| {
+            let Some((source, _)) = copy_id(id) else {
+                return true;
+            };
+            !self.parts[..self.built_in_count]
+                .iter()
+                .any(|part| part.id == source)
+                || self.parts.iter().any(|part| &part.id == id)
+        });
+        for (i, part) in self.parts.iter().enumerate() {
+            if i < self.built_in_count && part.points == self.saved[i] {
                 continue;
             }
             let mut profile = part.profile.clone();
@@ -308,7 +438,7 @@ impl Editor {
                 .iter()
                 .map(|&p| part.to_profile.transform_point3(p).to_array())
                 .collect();
-            profiles.insert(part.bone.name.into(), profile);
+            profiles.insert(part.id.clone(), profile);
         }
         geometric_bones::save_sidecar(&self.path, &profiles)?;
         self.profiles = profiles.clone();
@@ -317,13 +447,70 @@ impl Editor {
         Ok(profiles)
     }
 
-    fn select_part(&mut self, index: usize) {
-        self.active = index;
-        self.selected = vec![false; self.parts[index].points.len()];
-        self.chosen_region = None;
-        if self.element == Element::Bone {
-            self.selected.fill(true);
+    fn activate(&mut self, index: usize) {
+        if index != self.active {
+            self.chosen_region = None;
+            self.selected = vec![false; self.parts[index].points.len()];
+            self.marked.clear();
         }
+        self.active = index;
+    }
+
+    fn select_part(&mut self, index: usize) {
+        self.activate(index);
+        self.objects.fill(false);
+        self.objects[index] = true;
+        self.selected.fill(false);
+        self.marked.clear();
+    }
+
+    fn set_element(&mut self, element: Element) {
+        self.element = element;
+        self.selected.fill(false);
+        self.marked.clear();
+        if element != Element::Bone {
+            self.edit_element = element;
+        }
+    }
+
+    fn duplicate_objects(&mut self) -> bool {
+        if self.element != Element::Bone {
+            self.status = "Переключитесь в режим объектов, чтобы создать копию опоры.".into();
+            return false;
+        }
+        let originals: Vec<_> = self
+            .parts
+            .iter()
+            .zip(&self.objects)
+            .filter(|(_, chosen)| **chosen)
+            .map(|(part, _)| part.clone())
+            .collect();
+        if originals.is_empty() || self.parts.len() + originals.len() > self.built_in_count + 64 {
+            self.status = "Выберите опоры. Профиль поддерживает до 64 копий.".into();
+            return false;
+        }
+        let before = self.snapshot();
+        let first = self.parts.len();
+        for mut part in originals {
+            let source = part.bone.name;
+            let number = (1..)
+                .find(|number| {
+                    !self
+                        .parts
+                        .iter()
+                        .any(|p| copy_id(&p.id) == Some((source, *number)))
+                })
+                .unwrap();
+            part.id = format!("{source}.copy.{number}");
+            part.original = Some(part.points.clone());
+            self.parts.push(part);
+        }
+        self.objects.fill(false);
+        self.objects.resize(self.parts.len(), true);
+        self.activate(first);
+        self.commit(before);
+        self.status = "Созданы копии выбранных опор.".into();
+        true
     }
 
     fn direction(&self, axis: Axis) -> Vec3 {
@@ -338,14 +525,21 @@ impl Editor {
     }
 
     fn mirror_part(&self) -> Option<usize> {
-        let name = self.parts[self.active].bone.name;
+        self.mirror_of(self.active)
+    }
+
+    fn mirror_of(&self, index: usize) -> Option<usize> {
+        if index >= self.built_in_count {
+            return None;
+        }
+        let name = self.parts[index].bone.name;
         let (stem, side) = name.rsplit_once('.')?;
         let side = match side {
             "L" => "R",
             "R" => "L",
             _ => return None,
         };
-        self.parts
+        self.parts[..self.built_in_count]
             .iter()
             .position(|part| part.bone.name.rsplit_once('.') == Some((stem, side)))
     }
@@ -393,15 +587,23 @@ impl Editor {
                 / count as f32
         })
     }
-    fn capture_patch(&self, pivot: Vec3) -> Option<Patch> {
-        let seed = self
-            .chosen_region
+    fn capture_patch_for(&self, index: usize, pivot: Vec3) -> Option<Patch> {
+        let seed = (index == self.active)
+            .then_some(self.chosen_region)
+            .flatten()
             .or_else(|| self.surface.nearest(pivot, self.snap.distance, None))?;
         Some(self.surface.patch(seed, self.snap.radius))
     }
 
-    fn project(&self, points: &mut [Vec3], patch: &Patch) -> Result<(), &'static str> {
-        let pivot = self.pivot(points).ok_or("Выделите геометрию.")?;
+    fn project(
+        &self,
+        index: usize,
+        points: &mut [Vec3],
+        patch: &Patch,
+    ) -> Result<(), &'static str> {
+        let pivot = self
+            .part_pivot(index, points)
+            .ok_or("Выделите геометрию.")?;
         if self.snap.strength == 0.0 {
             return Ok(());
         }
@@ -420,12 +622,12 @@ impl Editor {
         if self.snap.align || self.snap.preserve {
             let hit = cast(pivot).ok_or(no_hit)?;
             if self.snap.align {
-                let triangles = &self.parts[self.active].bone.triangles;
+                let triangles = &self.parts[index].bone.triangles;
                 // A closed support has a zero summed normal. Use the face closest to
                 // the projection target, limited to faces touching the selection.
                 let average = triangles
                     .iter()
-                    .filter(|ids| ids.iter().any(|&i| self.selected[i]))
+                    .filter(|ids| ids.iter().any(|&i| self.is_selected(index, i)))
                     .filter_map(|ids| {
                         let [a, b, c] = ids.map(|i| points[i]);
                         let normal = (b - a).cross(c - a).try_normalize()?;
@@ -450,8 +652,8 @@ impl Editor {
                     (hit.point + hit.normal * self.snap.offset - pivot) * self.snap.strength;
             }
         }
-        for (p, &selected) in points.iter_mut().zip(&self.selected) {
-            if !selected {
+        for (i, p) in points.iter_mut().enumerate() {
+            if !self.is_selected(index, i) {
                 continue;
             }
             if self.snap.preserve {
@@ -468,77 +670,162 @@ impl Editor {
         Ok(())
     }
 
-    fn apply(&mut self, before: &Snapshot, candidate: Vec<Vec3>) -> Result<(), &'static str> {
-        let part = &self.parts[self.active];
-        if !surface_snap::valid_geometry(&candidate, &part.bone.triangles)
-            || candidate
-                .iter()
-                .any(|&p| part.to_profile.transform_point3(p).abs().max_element() > 2.)
-        {
-            return Err("Изменение отклонено: грани пересекаются, вырождаются или выходят за пределы профиля.");
+    fn is_selected(&self, part: usize, point: usize) -> bool {
+        if self.element == Element::Bone {
+            self.objects[part]
+        } else {
+            part == self.active && self.selected[point]
         }
-        let mirror = if self.mirror {
-            let index = self.mirror_part().ok_or("Зеркальная опора отсутствует.")?;
-            let other = &self.parts[index];
-            if other.profile.triangles != part.profile.triangles
-                || other.profile.quads != part.profile.quads
-                || other.points.len() != candidate.len()
-            {
-                return Err("Топология зеркальной опоры отличается.");
-            }
-            let matrix = other.to_world * part.to_profile;
-            let points: Vec<_> = before[index]
-                .iter()
-                .zip(candidate.iter().zip(&before[self.active]))
-                .map(|(&p, (&now, &old))| p + matrix.transform_vector3(now - old))
-                .collect();
-            if !surface_snap::valid_geometry(&points, &other.bone.triangles)
-                || points
-                    .iter()
-                    .any(|&p| other.to_profile.transform_point3(p).abs().max_element() > 2.)
-            {
-                return Err("Изменение отклонено: зеркальная опора стала недопустимой.");
-            }
-            Some((index, points))
+    }
+
+    fn part_pivot(&self, part: usize, points: &[Vec3]) -> Option<Vec3> {
+        if self.element == Element::Bone {
+            self.objects[part].then(|| points.iter().sum::<Vec3>() / points.len() as f32)
+        } else if part == self.active {
+            self.pivot(points)
         } else {
             None
-        };
-        self.parts[self.active].points = candidate;
-        if let Some((i, points)) = mirror {
-            self.parts[i].points = points;
+        }
+    }
+
+    fn selection_center(&self) -> Option<Vec3> {
+        if self.element != Element::Bone {
+            return self.pivot(&self.parts[self.active].points);
+        }
+        let (sum, count) = self
+            .parts
+            .iter()
+            .zip(&self.objects)
+            .filter(|(_, chosen)| **chosen)
+            .fold((Vec3::ZERO, 0), |(sum, count), (part, _)| {
+                (
+                    sum + part.points.iter().sum::<Vec3>(),
+                    count + part.points.len(),
+                )
+            });
+        (count > 0).then(|| sum / count as f32)
+    }
+
+    fn transform_pivot(&self) -> Option<Vec3> {
+        let selection = self.selection_center()?;
+        let points = &self.parts[self.active].points;
+        Some(if self.bone_pivot {
+            points.iter().sum::<Vec3>() / points.len() as f32
+        } else {
+            selection
+        })
+    }
+
+    fn apply(
+        &mut self,
+        before: &Snapshot,
+        mut candidates: Vec<Option<Vec<Vec3>>>,
+    ) -> Result<(), &'static str> {
+        if self.mirror {
+            for index in 0..self.built_in_count {
+                let Some(other_id) = self.mirror_of(index) else {
+                    continue;
+                };
+                // Both explicitly selected objects already receive the common transform.
+                let directly_selected = if self.element == Element::Bone {
+                    self.objects[index]
+                } else {
+                    index == self.active
+                };
+                if !directly_selected || candidates[other_id].is_some() {
+                    continue;
+                }
+                let Some(candidate) = &candidates[index] else {
+                    continue;
+                };
+                let part = &self.parts[index];
+                let other = &self.parts[other_id];
+                if other.profile.triangles != part.profile.triangles
+                    || other.profile.quads != part.profile.quads
+                    || other.points.len() != candidate.len()
+                {
+                    return Err("Топология зеркальной опоры отличается.");
+                }
+                let matrix = other.to_world * part.to_profile;
+                candidates[other_id] = Some(
+                    before[other_id]
+                        .iter()
+                        .zip(candidate.iter().zip(&before[index]))
+                        .map(|(&p, (&now, &old))| p + matrix.transform_vector3(now - old))
+                        .collect(),
+                );
+            }
+        }
+        for (part, candidate) in self.parts.iter().zip(&candidates) {
+            if let Some(points) = candidate {
+                if !surface_snap::valid_geometry(points, &part.bone.triangles)
+                    || points
+                        .iter()
+                        .any(|&p| part.to_profile.transform_point3(p).abs().max_element() > 2.0)
+                {
+                    return Err("Изменение отклонено: пересечение, вырождение или выход за пределы профиля.");
+                }
+            }
+        }
+        for (i, (part, candidate)) in self.parts.iter_mut().zip(candidates).enumerate() {
+            if let Some(points) = candidate {
+                part.points = points;
+            } else if part.points != before[i] {
+                part.points.clone_from(&before[i]);
+            }
         }
         Ok(())
     }
 
     fn project_selection(&mut self) {
         let before = self.snapshot();
-        let mut target = before[self.active].clone();
         let result = (|| {
-            let pivot = self.pivot(&target).ok_or("Выделите геометрию.")?;
-            let patch = self
-                .capture_patch(pivot)
-                .ok_or("Выберите участок на поверхности или увеличьте расстояние.")?;
-            self.project(&mut target, &patch)?;
-            self.apply(&before, target)
+            if self.selection_center().is_none() {
+                return Err("Выделите геометрию.");
+            }
+            let mut targets = vec![None; self.parts.len()];
+            for (i, target) in targets.iter_mut().enumerate() {
+                let Some(pivot) = self.part_pivot(i, &before[i]) else {
+                    continue;
+                };
+                let patch = self
+                    .capture_patch_for(i, pivot)
+                    .ok_or("Выберите участок или увеличьте расстояние привязки.")?;
+                let mut points = before[i].clone();
+                self.project(i, &mut points, &patch)?;
+                *target = Some(points);
+            }
+            self.apply(&before, targets)
         })();
         match result {
             Ok(()) => {
                 self.commit(before);
                 self.status = "Выделение спроецировано.".into();
             }
-            Err(e) => self.status = e.into(),
+            Err(error) => self.status = error.into(),
         }
     }
 
     fn start(&mut self, start: Pos2, transform: Transform, axis: Option<Axis>, button_drag: bool) {
-        if let Some(pivot) = self.pivot(&self.parts[self.active].points) {
+        if let Some(pivot) = self.transform_pivot() {
             self.gesture = Some(Gesture {
                 before: self.snapshot(),
                 pivot,
                 start,
                 transform,
                 axis,
-                patch: self.capture_patch(pivot),
+                plane: None,
+                number: String::new(),
+                duplicate_move: false,
+                patches: self
+                    .parts
+                    .iter()
+                    .enumerate()
+                    .map(|(i, part)| {
+                        self.part_pivot(i, &part.points)
+                            .and_then(|pivot| self.capture_patch_for(i, pivot))
+                    })
+                    .collect(),
                 button_drag,
                 last_query: None,
             });
@@ -548,26 +835,40 @@ impl Editor {
         }
     }
 
-    fn update_gesture(&mut self, rect: Rect, pointer: Pos2) {
+    fn update_gesture(&mut self, rect: Rect, pointer: Pos2, precise: bool) {
         let Some(mut gesture) = self.gesture.take() else {
             return;
         };
-        let query = (pointer, gesture.axis, self.snap.enabled);
+        let numeric = gesture
+            .number
+            .replace(',', ".")
+            .parse::<f32>()
+            .ok()
+            .filter(|n| n.is_finite());
+        let query = (
+            pointer,
+            gesture.axis,
+            gesture.plane,
+            self.snap.enabled,
+            precise,
+            numeric,
+        );
         if gesture.last_query == Some(query) {
             self.gesture = Some(gesture);
             return;
         }
         gesture.last_query = Some(query);
-        let mut candidate = gesture.before[self.active].clone();
         let axis = gesture.axis.map(|axis| self.direction(axis));
         let origin = self.camera.position();
         let view = (origin - self.camera.target).normalize();
-        let ray = |p: Pos2| self.ray(rect, p);
-        let plane = |p: Pos2| plane_intersection(origin, ray(p), gesture.pivot, view);
+        let plane = |p: Pos2| {
+            let (origin, ray) = self.ray(rect, p);
+            plane_intersection(origin, ray, gesture.pivot, view)
+        };
         let delta = plane(gesture.start)
             .zip(plane(pointer))
             .map_or(Vec3::ZERO, |(a, b)| b - a);
-        let moved = if let Some(a) = axis {
+        let mut moved = if let Some(a) = axis {
             let basis = screen(&self.camera, rect, gesture.pivot + a * 0.18).zip(screen(
                 &self.camera,
                 rect,
@@ -587,33 +888,80 @@ impl Editor {
         } else {
             delta
         };
-        let distance = (pointer.x - gesture.start.x) - 0.45 * (pointer.y - gesture.start.y);
-        let rotation = Quat::from_axis_angle(axis.unwrap_or(view), distance * 0.013);
-        let scale = (distance * 0.009).exp().clamp(0.05, 20.);
-        for (p, &selected) in candidate.iter_mut().zip(&self.selected) {
-            if !selected {
-                continue;
-            }
-            let v = *p - gesture.pivot;
-            *p = match gesture.transform {
-                Transform::Move => *p + moved,
-                Transform::Rotate => gesture.pivot + rotation * v,
-                Transform::Scale => {
-                    gesture.pivot + axis.map_or(v * scale, |a| v + a * (a.dot(v) * (scale - 1.)))
-                }
+        let speed = if precise { 0.1 } else { 1.0 };
+        let plane_normal = gesture.plane.map(|plane| self.direction(plane));
+        if let Some(n) = plane_normal {
+            let at = |p| {
+                let (origin, ray) = self.ray(rect, p);
+                plane_intersection(origin, ray, gesture.pivot, n)
             };
+            moved = at(gesture.start)
+                .zip(at(pointer))
+                .map_or(delta - n * n.dot(delta), |(a, b)| b - a);
         }
+        let move_direction = axis.unwrap_or_else(|| {
+            moved
+                .try_normalize()
+                .unwrap_or_else(|| view.cross(Vec3::Y).try_normalize().unwrap_or(Vec3::X))
+        });
+        moved = numeric.map_or_else(|| moved * speed, |n| move_direction * n);
+        let distance =
+            ((pointer.x - gesture.start.x) - 0.45 * (pointer.y - gesture.start.y)) * speed;
+        let rotation_axis = axis.unwrap_or(view);
+        let signed_angle = if gesture.button_drag && gesture.transform == Transform::Rotate {
+            let at = |p| {
+                let (origin, ray) = self.ray(rect, p);
+                plane_intersection(origin, ray, gesture.pivot, rotation_axis)
+            };
+            at(gesture.start)
+                .zip(at(pointer))
+                .and_then(|(a, b)| {
+                    let a = (a - gesture.pivot).try_normalize()?;
+                    let b = (b - gesture.pivot).try_normalize()?;
+                    Some(rotation_axis.dot(a.cross(b)).atan2(a.dot(b)) * speed)
+                })
+                .unwrap_or(distance * 0.013)
+        } else {
+            distance * 0.013
+        };
+        let rotation =
+            Quat::from_axis_angle(rotation_axis, numeric.map_or(signed_angle, f32::to_radians));
+        let scale = numeric
+            .unwrap_or_else(|| (distance * 0.009).exp())
+            .clamp(0.01, 20.0);
         let result = (|| {
-            if self.snap.enabled {
-                self.project(
-                    &mut candidate,
-                    gesture
-                        .patch
-                        .as_ref()
-                        .ok_or("Нет исходного участка для привязки.")?,
-                )?;
+            let mut targets = vec![None; self.parts.len()];
+            for (i, target) in targets.iter_mut().enumerate() {
+                if self.part_pivot(i, &gesture.before[i]).is_none() {
+                    continue;
+                }
+                let mut points = gesture.before[i].clone();
+                for (j, point) in points.iter_mut().enumerate() {
+                    if !self.is_selected(i, j) {
+                        continue;
+                    }
+                    let v = *point - gesture.pivot;
+                    *point = match gesture.transform {
+                        Transform::Move => *point + moved,
+                        Transform::Rotate => gesture.pivot + rotation * v,
+                        Transform::Scale => {
+                            gesture.pivot
+                                + axis.map_or(v * scale, |a| v + a * (a.dot(v) * (scale - 1.)))
+                        }
+                    };
+                }
+                if self.snap.enabled {
+                    self.project(
+                        i,
+                        &mut points,
+                        gesture.patches[i]
+                            .as_ref()
+                            .ok_or("Нет исходного участка для привязки.")?,
+                    )?;
+                }
+                *target = Some(points);
             }
-            self.apply(&gesture.before, candidate)
+            self.apply(&gesture.before, targets)
         })();
         if let Err(error) = result {
             self.status = error.into();
@@ -621,8 +969,8 @@ impl Editor {
         self.gesture = Some(gesture);
     }
 
-    fn ray(&self, rect: Rect, p: Pos2) -> Vec3 {
-        self.camera.ray(
+    fn ray(&self, rect: Rect, p: Pos2) -> (Vec3, Vec3) {
+        self.camera.picking_ray(
             Vec2::new(
                 (p.x - rect.left()) / rect.width(),
                 (p.y - rect.top()) / rect.height(),
@@ -631,14 +979,9 @@ impl Editor {
         )
     }
 
-    fn panel(&mut self, ui: &mut egui::Ui) -> Outcome {
+    fn panel(&mut self, ui: &mut egui::Ui, layout: &mut super::Layout) -> Outcome {
         ui.heading("Bone Edit Mode");
         ui.label("Нейтральная поза");
-        if self.gesture.is_some() {
-            ui.label("Enter — применить · Esc — отменить · X/Y/Z — ось");
-            ui.label(&self.status);
-            return Outcome::Stay;
-        }
         if ui
             .add_enabled(
                 self.gesture.is_none() && !self.dirty(),
@@ -649,144 +992,201 @@ impl Editor {
             return Outcome::Exit;
         }
         ui.separator();
-        self.display.panel(ui);
         let mut chosen = self.active;
         egui::ComboBox::from_id_salt("bone_part")
-            .selected_text(self.parts[self.active].bone.name)
+            .selected_text(&self.parts[self.active].id)
             .show_ui(ui, |ui| {
                 for (i, part) in self.parts.iter().enumerate() {
-                    ui.selectable_value(&mut chosen, i, part.bone.name);
+                    ui.selectable_value(&mut chosen, i, &part.id);
                 }
             });
         if chosen != self.active && self.gesture.is_none() {
             self.select_part(chosen);
         }
-        ui.horizontal(|ui| {
-            for (mode, label) in [
-                (Element::Bone, "Кость"),
-                (Element::Vertex, "Вершины"),
-                (Element::Edge, "Рёбра"),
-                (Element::Face, "Полигоны"),
-            ] {
-                if ui
-                    .selectable_value(&mut self.element, mode, label)
-                    .changed()
-                    && mode == Element::Bone
-                {
-                    self.selected.fill(true);
-                }
-            }
-        });
-        ui.horizontal(|ui| {
-            for (tool, label) in [
-                (Transform::Move, "G"),
-                (Transform::Rotate, "R"),
-                (Transform::Scale, "S"),
-            ] {
-                ui.selectable_value(&mut self.tool, tool, label);
-            }
-            ui.checkbox(&mut self.mirror, "Зеркало");
-            ui.checkbox(&mut self.local_axes, "Локальные оси");
-        });
-        ui.horizontal(|ui| {
-            if ui.button("Выделить всё").clicked() && self.gesture.is_none() {
-                self.selected.fill(true);
-            }
-            if ui.button("Снять").clicked() && self.gesture.is_none() {
-                self.selected.fill(false);
-            }
-        });
-        ui.separator();
-        ui.horizontal(|ui| {
-            let (rect, icon) = ui.allocate_exact_size(egui::vec2(16.0, 17.0), egui::Sense::click());
-            let center = rect.center();
-            let color = if self.snap.enabled {
-                skeleton_display::ACTIVE
-            } else {
-                ui.visuals().text_color()
-            };
-            // Draw the magnet in egui so the control is independent of emoji font coverage.
-            ui.painter().add(egui::Shape::line(
-                [
-                    (-5., -4.),
-                    (-5., 1.),
-                    (-3., 4.),
-                    (3., 4.),
-                    (5., 1.),
-                    (5., -4.),
-                ]
-                .map(|(x, y)| center + egui::vec2(x, y))
-                .to_vec(),
-                Stroke::new(2.2_f32, color),
-            ));
-            let button = ui.selectable_label(self.snap.enabled, "Surface Snap");
-            if icon.union(button).on_hover_text("Shift+Tab").clicked() {
-                self.snap.enabled = !self.snap.enabled;
-            }
-        });
-        egui::ComboBox::from_id_salt("bone_projection")
-            .selected_text(match self.snap.projection {
-                Projection::Nearest => "Ближайшая поверхность",
-                Projection::View => "По направлению камеры",
-                Projection::Axis => "По выбранной оси",
-            })
-            .show_ui(ui, |ui| {
-                ui.selectable_value(
-                    &mut self.snap.projection,
-                    Projection::Nearest,
-                    "Ближайшая поверхность",
-                );
-                ui.selectable_value(
-                    &mut self.snap.projection,
-                    Projection::View,
-                    "По направлению камеры",
-                );
-                ui.selectable_value(
-                    &mut self.snap.projection,
-                    Projection::Axis,
-                    "По выбранной оси",
-                );
-            });
-        if self.snap.projection == Projection::Axis {
-            ui.horizontal(|ui| {
-                for ax in Axis::ALL {
-                    ui.selectable_value(&mut self.snap.axis, ax, ax.label());
-                }
-            });
-        }
-        ui.add(egui::Slider::new(&mut self.snap.strength, 0. ..=1.).text("Сила"));
-        ui.add(egui::Slider::new(&mut self.snap.offset, -0.25 ..=0.25).text("Смещение"))
-            .on_hover_text("Со знаком вдоль нормали. Для открытой сетки знак не определяет внутреннюю область.");
-        ui.add(egui::Slider::new(&mut self.snap.distance, 0.01..=0.8).text("Макс. расстояние"));
-        ui.add(egui::Slider::new(&mut self.snap.radius, 0.10..=1.50).text("Радиус участка"));
-        ui.checkbox(&mut self.snap.align, "Выровнять по нормали");
-        ui.checkbox(&mut self.snap.preserve, "Сохранить форму")
-            .on_hover_text("При выключении каждая вершина проецируется независимо");
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             if ui
-                .selectable_label(self.picking_region, "Выбрать участок")
+                .selectable_label(self.element == Element::Bone, "Объекты")
+                .on_hover_text("Tab")
                 .clicked()
-                && self.gesture.is_none()
             {
-                self.picking_region = !self.picking_region;
-                if self.picking_region {
-                    self.status = "Щёлкните по телу в нужной области.".into();
-                }
+                self.set_element(Element::Bone);
             }
-            if ui.button("Авто").clicked() {
-                self.chosen_region = None;
-                self.picking_region = false;
+            if ui
+                .selectable_label(self.element != Element::Bone, "Редактирование")
+                .on_hover_text("Tab")
+                .clicked()
+            {
+                self.set_element(self.edit_element);
             }
         });
-        if ui
-            .add_enabled(
-                self.gesture.is_none(),
-                egui::Button::new("Проецировать выделение"),
-            )
-            .clicked()
-        {
-            self.project_selection();
+        if self.element != Element::Bone {
+            ui.horizontal_wrapped(|ui| {
+                for (mode, label) in [
+                    (Element::Vertex, "Вершины"),
+                    (Element::Edge, "Рёбра"),
+                    (Element::Face, "Грани"),
+                ] {
+                    if ui.selectable_label(self.element == mode, label).clicked() {
+                        self.set_element(mode);
+                    }
+                }
+            });
         }
+        super::workspace::section(
+            ui,
+            &mut layout.editing_tools_open,
+            "Инструменты",
+            |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    if ui
+                        .selectable_label(!self.show_gizmo, "Выбор")
+                        .on_hover_text("Q")
+                        .clicked()
+                    {
+                        self.show_gizmo = false;
+                    }
+                    for (tool, label) in [
+                        (Transform::Move, "G"),
+                        (Transform::Rotate, "R"),
+                        (Transform::Scale, "S"),
+                    ] {
+                        if ui
+                            .selectable_label(self.show_gizmo && self.tool == tool, label)
+                            .clicked()
+                        {
+                            self.tool = tool;
+                            self.show_gizmo = true;
+                        }
+                    }
+                });
+                ui.horizontal_wrapped(|ui| {
+                    ui.toggle_value(&mut self.local_axes, "Локальные оси");
+                    ui.toggle_value(&mut self.bone_pivot, "Центр опоры");
+                    ui.checkbox(&mut self.mirror, "Зеркало");
+                });
+                ui.horizontal_wrapped(|ui| {
+                    if ui.button("Рамка").on_hover_text("B").clicked() {
+                        self.box_select = true;
+                    }
+                    if ui.button("Всё").on_hover_text("A").clicked() {
+                        self.select_all(true);
+                    }
+                    if ui.button("Снять").clicked() {
+                        self.select_all(false);
+                    }
+                    if ui
+                        .add_enabled(self.element == Element::Bone, egui::Button::new("Копия"))
+                        .on_hover_text("Shift+D")
+                        .clicked()
+                    {
+                        self.duplicate_objects();
+                    }
+                });
+            },
+        );
+        super::workspace::section(
+            ui,
+            &mut layout.snap_open,
+            "Привязка к поверхности",
+            |ui| {
+                ui.separator();
+                ui.horizontal(|ui| {
+                    let (rect, icon) =
+                        ui.allocate_exact_size(egui::vec2(16.0, 17.0), egui::Sense::click());
+                    let center = rect.center();
+                    let color = if self.snap.enabled {
+                        skeleton_display::ACTIVE
+                    } else {
+                        ui.visuals().text_color()
+                    };
+                    // Draw the magnet in egui so the control is independent of emoji font coverage.
+                    ui.painter().add(egui::Shape::line(
+                        [
+                            (-5., -4.),
+                            (-5., 1.),
+                            (-3., 4.),
+                            (3., 4.),
+                            (5., 1.),
+                            (5., -4.),
+                        ]
+                        .map(|(x, y)| center + egui::vec2(x, y))
+                        .to_vec(),
+                        Stroke::new(2.2_f32, color),
+                    ));
+                    let button = ui.selectable_label(self.snap.enabled, "Surface Snap");
+                    if icon.union(button).on_hover_text("Shift+Tab").clicked() {
+                        self.snap.enabled = !self.snap.enabled;
+                    }
+                });
+                egui::ComboBox::from_id_salt("bone_projection")
+                    .selected_text(match self.snap.projection {
+                        Projection::Nearest => "Ближайшая поверхность",
+                        Projection::View => "По направлению камеры",
+                        Projection::Axis => "По выбранной оси",
+                    })
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(
+                            &mut self.snap.projection,
+                            Projection::Nearest,
+                            "Ближайшая поверхность",
+                        );
+                        ui.selectable_value(
+                            &mut self.snap.projection,
+                            Projection::View,
+                            "По направлению камеры",
+                        );
+                        ui.selectable_value(
+                            &mut self.snap.projection,
+                            Projection::Axis,
+                            "По выбранной оси",
+                        );
+                    });
+                if self.snap.projection == Projection::Axis {
+                    ui.horizontal(|ui| {
+                        for ax in Axis::ALL {
+                            ui.selectable_value(&mut self.snap.axis, ax, ax.label());
+                        }
+                    });
+                }
+                ui.add(egui::Slider::new(&mut self.snap.strength, 0. ..=1.).text("Сила"));
+                ui.add(egui::Slider::new(&mut self.snap.offset, -0.25 ..=0.25).text("Смещение"))
+            .on_hover_text("Со знаком вдоль нормали. Для открытой сетки знак не определяет внутреннюю область.");
+                ui.add(
+                    egui::Slider::new(&mut self.snap.distance, 0.01..=0.8).text("Макс. расстояние"),
+                );
+                ui.add(
+                    egui::Slider::new(&mut self.snap.radius, 0.10..=1.50).text("Радиус участка"),
+                );
+                ui.checkbox(&mut self.snap.align, "Выровнять по нормали");
+                ui.checkbox(&mut self.snap.preserve, "Сохранить форму")
+                    .on_hover_text("При выключении каждая вершина проецируется независимо");
+                ui.horizontal(|ui| {
+                    if ui
+                        .selectable_label(self.picking_region, "Выбрать участок")
+                        .clicked()
+                        && self.gesture.is_none()
+                    {
+                        self.picking_region = !self.picking_region;
+                        if self.picking_region {
+                            self.status = "Щёлкните по телу в нужной области.".into();
+                        }
+                    }
+                    if ui.button("Авто").clicked() {
+                        self.chosen_region = None;
+                        self.picking_region = false;
+                    }
+                });
+                if ui
+                    .add_enabled(
+                        self.gesture.is_none(),
+                        egui::Button::new("Проецировать выделение"),
+                    )
+                    .clicked()
+                {
+                    self.project_selection();
+                }
+            },
+        );
         ui.separator();
         if ui.button("Сбросить форму кости").clicked() {
             self.reset_part();
@@ -829,175 +1229,81 @@ impl Editor {
             self.undo.clear();
             self.redo.clear();
         }
-        ui.small("ЛКМ — выбор · Shift — добавить · ПКМ — вращение камеры");
-        ui.small("1 — спереди · Shift+1 — сзади · 3 — сбоку");
+        ui.small("Нейтральная поза · правка анатомических опор");
         ui.label(&self.status);
         Outcome::Stay
     }
 
-    pub(super) fn update(&mut self, ctx: &egui::Context) -> Outcome {
+    pub(super) fn update(&mut self, ctx: &egui::Context, layout: &mut super::Layout) -> Outcome {
         let mut outcome = Outcome::Stay;
-        egui::SidePanel::left("bone_edit")
-            .default_width(318.)
-            .show(ctx, |ui| {
-                egui::ScrollArea::vertical().show(ui, |ui| {
-                    outcome = self.panel(ui);
-                });
-            });
-        egui::CentralPanel::default().show(ctx, |ui| {
-            let (rect, view) =
-                ui.allocate_exact_size(ui.available_size(), egui::Sense::click_and_drag());
-            if rect.width() < 1. || rect.height() < 1. {
-                return;
-            }
-            let mouse_delta = ctx.input(|i| i.pointer.delta());
-            if self.gesture.is_none() && view.dragged_by(egui::PointerButton::Secondary) {
-                self.camera.orbit(Vec2::new(mouse_delta.x, mouse_delta.y));
-            }
-            if self.gesture.is_none() && view.dragged_by(egui::PointerButton::Middle) {
-                self.camera
-                    .pan(Vec2::new(mouse_delta.x, mouse_delta.y), rect.height());
-            }
-            if self.gesture.is_none() && view.hovered() {
-                self.camera.zoom(ui.input(|i| i.raw_scroll_delta.y));
-            }
-            let pointer = ctx.pointer_latest_pos();
-            if !ctx.wants_keyboard_input() {
-                if ctx.input_mut(|i| i.consume_key(egui::Modifiers::SHIFT, egui::Key::Tab)) {
-                    self.snap.enabled = !self.snap.enabled;
-                }
-                let key = |key| ctx.input(|i| i.key_pressed(key));
-                if let Some(gesture) = &mut self.gesture {
-                    for (axis, k) in [
-                        (Axis::X, egui::Key::X),
-                        (Axis::Y, egui::Key::Y),
-                        (Axis::Z, egui::Key::Z),
-                    ] {
-                        if key(k) {
-                            gesture.axis = if gesture.axis == Some(axis) {
-                                None
-                            } else {
-                                Some(axis)
-                            };
-                        }
-                    }
-                } else {
-                    let modified = ctx.input(|i| i.modifiers.command || i.modifiers.alt);
-                    if modified && key(egui::Key::Z) {
-                        self.history(ctx.input(|i| i.modifiers.shift));
-                    }
-                    if modified && key(egui::Key::Y) {
-                        self.history(true);
-                    }
-                    if !modified && key(egui::Key::A) {
-                        self.selected.fill(true);
-                    }
-                    if !modified {
-                        let rear = ctx.input(|i| i.modifiers.shift);
-                        if key(egui::Key::Num1) {
-                            self.camera
-                                .orient(if rear { std::f32::consts::PI } else { 0.0 }, 0.0);
-                        }
-                        if key(egui::Key::Num3) {
-                            self.camera.orient(std::f32::consts::FRAC_PI_2, 0.0);
-                        }
-                    }
-                    if !modified {
-                        for (transform, k) in [
-                            (Transform::Move, egui::Key::G),
-                            (Transform::Rotate, egui::Key::R),
-                            (Transform::Scale, egui::Key::S),
-                        ] {
-                            if key(k) {
-                                self.start(
-                                    pointer.unwrap_or(rect.center()),
-                                    transform,
-                                    None,
-                                    false,
-                                );
-                                self.tool = transform;
-                            }
-                        }
-                    }
-                }
-            }
-            if self.gesture.is_none()
-                && ctx.input(|i| i.pointer.primary_pressed())
-                && view.hovered()
-                && !self.picking_region
-            {
-                if let Some(p) = pointer {
-                    if let Some(axis) = self.gizmo_axis(rect, p) {
-                        self.start(p, self.tool, Some(axis), true);
-                    }
-                }
-            }
-            if self.gesture.is_some() {
-                let cancel = ctx.input(|i| i.key_pressed(egui::Key::Escape) || !i.focused);
-                if cancel {
-                    let previous = self.gesture.take().unwrap().before;
-                    self.restore(previous);
-                    self.status = "Операция отменена.".into();
-                } else {
-                    if let Some(p) = pointer {
-                        self.update_gesture(rect, p);
-                    }
-                    let accept = ctx.input(|i| {
-                        i.key_pressed(egui::Key::Enter)
-                            || (self.gesture.as_ref().unwrap().button_drag
-                                && i.pointer.primary_released())
-                            || (!self.gesture.as_ref().unwrap().button_drag
-                                && view.hovered()
-                                && i.pointer.primary_pressed())
+        if layout.tools {
+            let panel = egui::SidePanel::left("bone_edit")
+                .default_width(layout.width(ctx, false))
+                .min_width(170.0)
+                .max_width((ctx.screen_rect().width() * 0.33).max(170.0))
+                .resizable(self.gesture.is_none())
+                .show(ctx, |ui| {
+                    ui.set_min_width(ui.available_width());
+                    egui::ScrollArea::vertical().show(ui, |ui| {
+                        ui.add_enabled_ui(self.gesture.is_none(), |ui| {
+                            outcome = self.panel(ui, layout);
+                        });
                     });
-                    if accept {
-                        let previous = self.gesture.take().unwrap().before;
-                        self.commit(previous);
-                    }
-                }
-            } else if view.clicked_by(egui::PointerButton::Primary) {
-                if let Some(p) = pointer {
-                    if self.picking_region {
-                        let r = self.ray(rect, p);
-                        self.chosen_region = self.surface.ray(self.camera.position(), r, 50., None);
-                        self.picking_region = false;
-                        self.status = if self.chosen_region.is_some() {
-                            "Участок зафиксирован."
-                        } else {
-                            "Луч не попал в поверхность."
-                        }
-                        .into();
-                    } else {
-                        self.pick(rect, p, ctx.input(|i| i.modifiers.shift));
-                    }
-                }
-            }
-            self.draw(ui, rect);
-        });
+                });
+            layout.left = panel.response.rect.width();
+        }
+        if layout.properties {
+            let panel = egui::SidePanel::right("bone_properties")
+                .default_width(layout.width(ctx, true))
+                .min_width(170.0)
+                .max_width((ctx.screen_rect().width() * 0.33).max(170.0))
+                .resizable(self.gesture.is_none())
+                .show(ctx, |ui| {
+                    ui.set_min_width(ui.available_width());
+                    egui::ScrollArea::vertical().show(ui, |ui| {
+                        self.display.panel(ui, &mut layout.skeleton_open);
+                        super::workspace::section(
+                            ui,
+                            &mut layout.selection_open,
+                            "Выбранная опора",
+                            |ui| {
+                                let part = &self.parts[self.active];
+                                ui.strong(&part.id);
+                                ui.label(format!(
+                                    "Вершины: {} · Квады: {}",
+                                    part.points.len(),
+                                    part.profile.quads.len()
+                                ));
+                                if self.element == Element::Bone {
+                                    ui.label(format!(
+                                        "Выбрано опор: {}",
+                                        self.objects.iter().filter(|&&s| s).count()
+                                    ));
+                                } else {
+                                    ui.label(format!("Выделено элементов: {}", self.marked.len()));
+                                }
+                            },
+                        );
+                    });
+                });
+            layout.right = panel.response.rect.width();
+        }
+        egui::CentralPanel::default().show(ctx, |ui| self.viewport(ui));
         outcome
-    }
-
-    fn gizmo_axis(&self, rect: Rect, pointer: Pos2) -> Option<Axis> {
-        let pivot = self.pivot(&self.parts[self.active].points)?;
-        Axis::ALL.into_iter().find(|a| {
-            screen(&self.camera, rect, pivot + self.direction(*a) * 0.18)
-                .is_some_and(|p| p.distance(pointer) <= 9.)
-        })
     }
 
     fn pick(&mut self, rect: Rect, pointer: Pos2, add: bool) {
         if !self.display.polygonal {
             return;
         }
-        let eye = self.camera.position();
-        let ray = self.ray(rect, pointer);
+        let (eye, ray) = self.ray(rect, pointer);
         let depth = (!self.display.in_front && self.display.opacity > 0.0).then_some(&self.surface);
         if self.element == Element::Bone {
             let hit = self
                 .parts
                 .iter()
                 .enumerate()
-                .filter(|(i, _)| !self.display.isolate || *i == self.active)
+                .filter(|(i, _)| !self.display.isolate || self.objects[*i])
                 .filter_map(|(i, part)| {
                     part.bone
                         .triangles
@@ -1012,9 +1318,18 @@ impl Editor {
                 })
                 .min_by(|(_, a), (_, b)| a.total_cmp(b));
             if let Some((index, _)) = hit {
-                self.select_part(index);
+                if add {
+                    self.objects[index] = !self.objects[index];
+                    if self.objects[index] {
+                        self.activate(index);
+                    } else if let Some(other) = self.objects.iter().position(|&selected| selected) {
+                        self.activate(other);
+                    }
+                } else {
+                    self.select_part(index);
+                }
             } else if !add {
-                self.selected.fill(false);
+                self.objects.fill(false);
             }
             return;
         }
@@ -1023,63 +1338,54 @@ impl Editor {
             .points
             .iter()
             .map(|&p| {
-                screen(&self.camera, rect, p).filter(|_| skeleton_display::visible(eye, p, depth))
+                screen(&self.camera, rect, p)
+                    .filter(|_| skeleton_display::visible(self.camera.visibility_eye(p), p, depth))
             })
             .collect();
-        let closest = match self.element {
-            Element::Bone => unreachable!("handled above"),
-            Element::Vertex => coords
-                .iter()
-                .enumerate()
-                .filter_map(|(i, p)| p.map(|p| (p.distance(pointer), vec![i])))
-                .filter(|(d, _)| *d < 12.)
-                .min_by(|a, b| a.0.total_cmp(&b.0)),
-            Element::Edge => part
-                .bone
-                .edges
-                .iter()
-                .filter_map(|&[a, b]| {
-                    let (p, q) = coords[a].zip(coords[b])?;
-                    let edge = q - p;
-                    let t = ((pointer - p).dot(edge) / edge.length_sq().max(1e-5)).clamp(0., 1.);
-                    Some((pointer.distance(p + edge * t), vec![a, b]))
-                })
-                .filter(|(d, _)| *d < 11.)
-                .min_by(|a, b| a.0.total_cmp(&b.0)),
-            Element::Face => part
-                .bone
-                .quads
-                .iter()
-                .map(|q| &q[..])
-                .chain(part.profile.triangles.iter().map(|q| &q[..]))
-                .filter_map(|ids| {
-                    let dist = ids[1..]
+        let closest = self
+            .elements()
+            .into_iter()
+            .enumerate()
+            .filter_map(|(id, points)| {
+                let distance = match self.element {
+                    Element::Bone => unreachable!(),
+                    Element::Vertex => coords[points[0]]?.distance(pointer),
+                    Element::Edge => {
+                        let start = coords[points[0]]?;
+                        let end = coords[points[1]]?;
+                        let edge = end - start;
+                        let fraction = ((pointer - start).dot(edge) / edge.length_sq().max(1e-5))
+                            .clamp(0.0, 1.0);
+                        (start + edge * fraction).distance(pointer)
+                    }
+                    Element::Face => points[1..]
                         .windows(2)
                         .filter_map(|pair| {
-                            crate::physics::ray_triangle(
-                                self.camera.position(),
+                            let (t, _) = crate::physics::ray_triangle(
+                                eye,
                                 ray,
-                                part.points[ids[0]],
+                                part.points[points[0]],
                                 part.points[pair[0]],
                                 part.points[pair[1]],
-                            )
-                            .filter(|(d, _)| skeleton_display::visible(eye, eye + ray * *d, depth))
-                            .map(|(d, _)| d)
+                            )?;
+                            skeleton_display::visible(eye, eye + ray * t, depth).then_some(t)
                         })
-                        .min_by(f32::total_cmp)?;
-                    Some((dist, ids.to_vec()))
-                })
-                .min_by(|a, b| a.0.total_cmp(&b.0)),
-        };
+                        .min_by(f32::total_cmp)?,
+                };
+                (self.element == Element::Face || distance <= 11.0).then_some((id, distance))
+            })
+            .min_by(|a, b| a.1.total_cmp(&b.1));
         if !add {
-            self.selected.fill(false);
+            self.marked.clear();
         }
-        if let Some((_, ids)) = closest {
-            let selected = !add || !ids.iter().all(|&i| self.selected[i]);
-            for i in ids {
-                self.selected[i] = selected;
+        if let Some((id, _)) = closest {
+            if let Some(existing) = self.marked.iter().position(|&old| old == id) {
+                self.marked.swap_remove(existing);
+            } else {
+                self.marked.push(id);
             }
         }
+        self.update_selected_points();
     }
 
     fn draw(&self, ui: &egui::Ui, rect: Rect) {
@@ -1133,7 +1439,11 @@ impl Editor {
         }
         if display.polygonal {
             for (index, part) in self.parts.iter().enumerate() {
-                let active = index == self.active;
+                let active = if self.element == Element::Bone {
+                    self.objects[index]
+                } else {
+                    index == self.active
+                };
                 if display.isolate && !active {
                     continue;
                 }
@@ -1142,30 +1452,48 @@ impl Editor {
                 } else {
                     Color32::GOLD
                 };
+                if display.faces {
+                    for &ids in &part.bone.triangles {
+                        let color = if ids.iter().all(|&id| self.is_selected(index, id)) {
+                            Color32::from_rgba_unmultiplied(240, 197, 50, 105)
+                        } else {
+                            Color32::from_rgba_unmultiplied(89, 205, 190, 58)
+                        };
+                        overlay.face(ids.map(|i| part.points[i]), color);
+                    }
+                }
                 if display.edges {
                     for &[a, b] in &part.bone.edges {
-                        let selected = active && self.selected[a] && self.selected[b];
+                        let selected = self.is_selected(index, a) && self.is_selected(index, b);
                         overlay.line(
                             part.points[a],
                             part.points[b],
                             if selected { 2.6 } else { 1.5 },
-                            if selected { Color32::YELLOW } else { color },
+                            if selected && self.element != Element::Bone {
+                                Color32::YELLOW
+                            } else {
+                                color
+                            },
                         );
                     }
                 }
                 if display.vertices {
                     for (i, &point) in part.points.iter().enumerate() {
-                        let selected = active && self.selected[i];
+                        let selected = self.is_selected(index, i);
                         overlay.point(
                             point,
                             if selected { 4.0 } else { 2.7 },
-                            if selected { Color32::YELLOW } else { color },
+                            if selected && self.element != Element::Bone {
+                                Color32::YELLOW
+                            } else {
+                                color
+                            },
                         );
                     }
                 }
                 if display.names {
                     let center = part.points.iter().sum::<Vec3>() / part.points.len() as f32;
-                    overlay.label(center, part.bone.name, color);
+                    overlay.label(center, &part.id, color);
                 }
             }
         }
@@ -1174,28 +1502,23 @@ impl Editor {
                 painter.circle_stroke(p, 6., Stroke::new(2_f32, Color32::LIGHT_BLUE));
             }
         }
-        if let Some(p) = self.pivot(&self.parts[self.active].points) {
-            if let Some(start) = screen(&self.camera, rect, p) {
-                for (axis, color) in Axis::ALL.into_iter().zip([
-                    Color32::LIGHT_RED,
-                    Color32::LIGHT_GREEN,
-                    Color32::LIGHT_BLUE,
-                ]) {
-                    if let Some(end) = screen(&self.camera, rect, p + self.direction(axis) * 0.18) {
-                        painter.line_segment([start, end], Stroke::new(2_f32, color));
-                        painter.circle_filled(end, 4., color);
-                        painter.text(
-                            end + egui::vec2(7., -7.),
-                            egui::Align2::CENTER_CENTER,
-                            axis.label(),
-                            egui::FontId::monospace(12.),
-                            color,
-                        );
-                    }
-                }
-            }
+        if let (Some(a), Some(b)) = (self.drag_box, ui.ctx().pointer_latest_pos()) {
+            let area = Rect::from_two_pos(a, b);
+            painter.rect_filled(area, 0.0, Color32::from_rgba_unmultiplied(78, 162, 245, 35));
+            painter.rect_stroke(
+                area,
+                0.0,
+                Stroke::new(1.0_f32, Color32::LIGHT_BLUE),
+                egui::StrokeKind::Inside,
+            );
         }
+        self.draw_gizmo(&painter, rect);
     }
+}
+
+fn copy_id(id: &str) -> Option<(&str, usize)> {
+    let (source, number) = id.rsplit_once(".copy.")?;
+    Some((source, number.parse().ok()?))
 }
 
 fn screen(camera: &Camera, rect: Rect, point: Vec3) -> Option<Pos2> {
@@ -1291,7 +1614,7 @@ mod tests {
         assert_eq!(reopened.appearance.face_uv, original_uv);
         assert_eq!(originals(&reopened), original_bind);
         let reopened_editor = Editor::new(&reopened, &reopened_body).unwrap();
-        for (loaded, expected) in reopened_editor.parts.iter().zip(&after) {
+        for (loaded, expected) in reopened_editor.parts.iter().zip(after.iter()) {
             assert!(loaded
                 .points
                 .iter()
@@ -1330,7 +1653,7 @@ mod tests {
         for (a, b) in editor
             .snapshot()
             .iter()
-            .zip(&before)
+            .zip(before.iter())
             .flat_map(|(a, b)| a.iter().zip(b))
         {
             assert!(a.distance(*b) < 1e-5);
@@ -1338,6 +1661,73 @@ mod tests {
         editor
             .save()
             .expect("replace the existing sidecar atomically");
+        let neutral = editor.snapshot();
+        editor.snap.enabled = false;
+        editor.mirror = false;
+        editor.objects[1] = true;
+        editor.start(rect.center(), Transform::Move, Some(Axis::X), false);
+        editor.gesture.as_mut().unwrap().number = "0.025".into();
+        let pointer = rect.center() + egui::vec2(13.0, 0.0);
+        editor.update_gesture(rect, pointer, false);
+        for id in 0..2 {
+            assert!(editor.parts[id]
+                .points
+                .iter()
+                .zip(&neutral[id])
+                .all(|(moved, base)| (*moved - *base - 0.025 * Vec3::X).length() < 1e-5));
+        }
+        let gesture = editor.gesture.take().unwrap();
+        editor.commit(gesture.before);
+        editor.history(false);
+        assert_eq!(editor.snapshot(), neutral);
+
+        editor.set_element(Element::Face);
+        editor.marked.extend([0, 1]);
+        editor.update_selected_points();
+        let shared = editor.parts[0].bone.quads[0]
+            .iter()
+            .copied()
+            .find(|i| editor.parts[0].bone.quads[1].contains(i))
+            .unwrap();
+        editor.marked.remove(0);
+        editor.update_selected_points();
+        assert!(editor.selected[shared]);
+        editor.set_element(Element::Vertex);
+        editor.select_box(rect, rect, false);
+        assert!(editor.selected.iter().any(|&selected| selected));
+        editor.set_element(Element::Bone);
+
+        editor.select_part(0);
+        assert!(editor.duplicate_objects());
+        assert_eq!(editor.parts.last().unwrap().id, "clavicle.L.copy.1");
+        editor.history(false);
+        assert_eq!(editor.parts.len(), neutral.len());
+        editor.history(true);
+        assert_eq!(editor.parts.last().unwrap().id, "clavicle.L.copy.1");
+        editor.save().unwrap();
+        let (with_copy, copy_body) = ImportedRig::load(&report_model).unwrap();
+        let roundtripped = Editor::new(&with_copy, &copy_body).unwrap();
+        assert_eq!(roundtripped.parts.last().unwrap().profile.quads.len(), 6);
+        assert_eq!(roundtripped.parts.last().unwrap().id, "clavicle.L.copy.1");
+        assert_eq!(with_copy.joint_ids.len(), original_rig.joint_ids.len());
+
+        editor.select_part(0);
+        editor.start(rect.center(), Transform::Move, Some(Axis::X), false);
+        let mut times = Vec::new();
+        for i in 1..=240 {
+            let start = Instant::now();
+            editor.update_gesture(
+                rect,
+                rect.center() + egui::vec2((i % 20 + 1) as f32, 0.0),
+                false,
+            );
+            times.push(start.elapsed().as_secs_f64() * 1000.0);
+        }
+        times.sort_by(f64::total_cmp);
+        println!(
+            "Preview CPU, 240 updates · median {:.4} ms · P95 {:.4} ms · max {:.4} ms",
+            times[120], times[227], times[239]
+        );
         assert_eq!(body.rest, original_body);
     }
 }
