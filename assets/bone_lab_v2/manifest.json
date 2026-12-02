@@ -1,0 +1,418 @@
+{
+  "source": "https://dbarchive.biosciencedbc.jp/data/bodyparts3d/LATEST/isa_BP3D_4.0_obj_99.zip",
+  "archive_etag": "\"881b153-6613cce719e43\"",
+  "attribution": "BodyParts3D, © The Database Center for Life Science licensed under CC Attribution 4.0 International",
+  "axis_conversion": "millimetres (X,Y,Z) to metres (X,Z,-Y)",
+  "groups": {
+    "humerus": {
+      "offset": [
+        0.1904165,
+        1.182865,
+        0.07564245
+      ],
+      "source_parts": [
+        "FMA23131"
+      ],
+      "landmarks": [
+        {
+          "name": "Головка",
+          "center": [
+            -0.0239127857142857,
+            0.1494582467532467,
+            0.0017398188311688334
+          ],
+          "surface": "Проксимальный ориентир",
+          "connects": "Лопатка"
+        },
+        {
+          "name": "Локоть",
+          "center": [
+            0.01572460416666668,
+            -0.147723125,
+            -0.005180654166666666
+          ],
+          "surface": "Дистальный ориентир",
+          "connects": "Предплечье"
+        }
+      ],
+      "levels": [
+        {
+          "file": "humerus-0.kafmesh",
+          "vertices": 1924,
+          "quads": 0,
+          "triangle_faces": 3844,
+          "triangles": 3844,
+          "sample_count": 0,
+          "mean_mm": 0.0,
+          "p95_mm": 0.0,
+          "max_sample_mm": 0.0,
+          "max_vertex_mm": 0.0,
+          "area_m2": 0.028145341804082864,
+          "sum_closed_volume_m3": 0.0001555522614009276,
+          "closed_components": 1,
+          "source_components": 1,
+          "tri_quality_p05": 0.23708552642254443,
+          "tri_quality_median": 0.7619864702374205
+        },
+        {
+          "file": "humerus-1.kafmesh",
+          "vertices": 617,
+          "quads": 336,
+          "triangle_faces": 558,
+          "triangles": 1230,
+          "sample_count": 32000,
+          "mean_mm": 0.1168967706002052,
+          "p95_mm": 0.3121343267117677,
+          "max_sample_mm": 0.8940354806913539,
+          "max_vertex_mm": 0.47129844501115,
+          "area_m2": 0.028217014762935987,
+          "sum_closed_volume_m3": 0.00015449811062961458,
+          "closed_components": 1,
+          "source_components": 1,
+          "tri_quality_p05": 0.16093233235326274,
+          "tri_quality_median": 0.6644556973584699
+        },
+        {
+          "file": "humerus-2.kafmesh",
+          "vertices": 184,
+          "quads": 96,
+          "triangle_faces": 172,
+          "triangles": 364,
+          "sample_count": 32000,
+          "mean_mm": 0.35760441361733564,
+          "p95_mm": 0.9464488471106548,
+          "max_sample_mm": 1.6818951840444387,
+          "max_vertex_mm": 0.8889119180087982,
+          "area_m2": 0.02830542239630768,
+          "sum_closed_volume_m3": 0.00015161190793904137,
+          "closed_components": 1,
+          "source_components": 1,
+          "tri_quality_p05": 0.18257170619345064,
+          "tri_quality_median": 0.7216254733729788
+        }
+      ]
+    },
+    "scapula": {
+      "offset": [
+        0.11176269999999999,
+        1.266905,
+        0.048884300000000006
+      ],
+      "source_parts": [
+        "FMA13396"
+      ],
+      "landmarks": [
+        {
+          "name": "Суставная впадина",
+          "center": [
+            0.045559075555555634,
+            0.06521285555555567,
+            -0.001729086999999999
+          ],
+          "surface": "Латеральная область",
+          "connects": "Головка"
+        },
+        {
+          "name": "Акромион",
+          "center": [
+            0.04170165000000002,
+            0.08157137500000008,
+            0.02187707531249998
+          ],
+          "surface": "Верхняя область",
+          "connects": "Ключица"
+        }
+      ],
+      "levels": [
+        {
+          "file": "scapula-0.kafmesh",
+          "vertices": 14055,
+          "quads": 0,
+          "triangle_faces": 28106,
+          "triangles": 28106,
+          "sample_count": 0,
+          "mean_mm": 0.0,
+          "p95_mm": 0.0,
+          "max_sample_mm": 0.0,
+          "max_vertex_mm": 0.0,
+          "area_m2": 0.03200791719314598,
+          "sum_closed_volume_m3": 7.319114391279056e-05,
+          "closed_components": 1,
+          "source_components": 1,
+          "tri_quality_p05": 0.2756135143542604,
+          "tri_quality_median": 0.7725059461755981
+        },
+        {
+          "file": "scapula-1.kafmesh",
+          "vertices": 2812,
+          "quads": 1427,
+          "triangle_faces": 2766,
+          "triangles": 5620,
+          "sample_count": 32000,
+          "mean_mm": 0.0526042103514017,
+          "p95_mm": 0.15073547252768973,
+          "max_sample_mm": 0.634215032614329,
+          "max_vertex_mm": 0.32049865849242254,
+          "area_m2": 0.0321082946686715,
+          "sum_closed_volume_m3": 7.311700375741277e-05,
+          "closed_components": 1,
+          "source_components": 1,
+          "tri_quality_p05": 0.13411591202340714,
+          "tri_quality_median": 0.5637842163156999
+        },
+        {
+          "file": "scapula-2.kafmesh",
+          "vertices": 634,
+          "quads": 270,
+          "triangle_faces": 724,
+          "triangles": 1264,
+          "sample_count": 32000,
+          "mean_mm": 0.16353491284178448,
+          "p95_mm": 0.43124700097571766,
+          "max_sample_mm": 1.2708899581793773,
+          "max_vertex_mm": 0.6370522567432088,
+          "area_m2": 0.032288227820673226,
+          "sum_closed_volume_m3": 7.279755616204594e-05,
+          "closed_components": 1,
+          "source_components": 1,
+          "tri_quality_p05": 0.15948533613745916,
+          "tri_quality_median": 0.5648288071700382
+        }
+      ]
+    },
+    "clavicle": {
+      "offset": [
+        0.07616036500000001,
+        1.331855,
+        0.10073275000000001
+      ],
+      "source_parts": [
+        "FMA13323"
+      ],
+      "landmarks": [
+        {
+          "name": "Грудинный конец",
+          "center": [
+            -0.06638707633333335,
+            -0.013532999999999995,
+            0.02923121666666666
+          ],
+          "surface": "Медиальная область",
+          "connects": "Грудина"
+        },
+        {
+          "name": "Акромиальный конец",
+          "center": [
+            0.065986435,
+            0.019390666666666674,
+            -0.02917458000000001
+          ],
+          "surface": "Латеральная область",
+          "connects": "Акромион"
+        }
+      ],
+      "levels": [
+        {
+          "file": "clavicle-0.kafmesh",
+          "vertices": 590,
+          "quads": 0,
+          "triangle_faces": 1176,
+          "triangles": 1176,
+          "sample_count": 0,
+          "mean_mm": 0.0,
+          "p95_mm": 0.0,
+          "max_sample_mm": 0.0,
+          "max_vertex_mm": 0.0,
+          "area_m2": 0.008493714113672845,
+          "sum_closed_volume_m3": 2.7156070177332138e-05,
+          "closed_components": 1,
+          "source_components": 1,
+          "tri_quality_p05": 0.2540491059601162,
+          "tri_quality_median": 0.6277448934575719
+        },
+        {
+          "file": "clavicle-1.kafmesh",
+          "vertices": 249,
+          "quads": 125,
+          "triangle_faces": 244,
+          "triangles": 494,
+          "sample_count": 31998,
+          "mean_mm": 0.0936792192243016,
+          "p95_mm": 0.24574455431202324,
+          "max_sample_mm": 0.6322472360286872,
+          "max_vertex_mm": 0.40456323813216466,
+          "area_m2": 0.008515743730412372,
+          "sum_closed_volume_m3": 2.6903757919399238e-05,
+          "closed_components": 1,
+          "source_components": 1,
+          "tri_quality_p05": 0.17880589052989332,
+          "tri_quality_median": 0.5432487229368936
+        },
+        {
+          "file": "clavicle-2.kafmesh",
+          "vertices": 78,
+          "quads": 35,
+          "triangle_faces": 82,
+          "triangles": 152,
+          "sample_count": 31998,
+          "mean_mm": 0.28860691407370703,
+          "p95_mm": 0.7153741844148654,
+          "max_sample_mm": 1.2804053079686477,
+          "max_vertex_mm": 0.6899927968230424,
+          "area_m2": 0.008552102463242943,
+          "sum_closed_volume_m3": 2.58145561205467e-05,
+          "closed_components": 1,
+          "source_components": 1,
+          "tri_quality_p05": 0.2217888906792513,
+          "tri_quality_median": 0.5985664364511485
+        }
+      ]
+    },
+    "rib_cage": {
+      "offset": [
+        0.0,
+        1.19248,
+        0.10690672505
+      ],
+      "source_parts": [
+        "FMA10014",
+        "FMA10037",
+        "FMA10059",
+        "FMA10081",
+        "FMA7486",
+        "FMA7487",
+        "FMA7488",
+        "FMA7857",
+        "FMA7875",
+        "FMA7882",
+        "FMA7886",
+        "FMA7909",
+        "FMA7913",
+        "FMA7957",
+        "FMA7976",
+        "FMA7987",
+        "FMA8005",
+        "FMA8012",
+        "FMA8031",
+        "FMA8039",
+        "FMA8058",
+        "FMA8066",
+        "FMA8070",
+        "FMA8093",
+        "FMA8112",
+        "FMA8148",
+        "FMA8167",
+        "FMA8175",
+        "FMA8194",
+        "FMA8202",
+        "FMA8221",
+        "FMA8229",
+        "FMA8248",
+        "FMA8256",
+        "FMA8275",
+        "FMA8283",
+        "FMA8310",
+        "FMA8364",
+        "FMA8391",
+        "FMA8445",
+        "FMA8472",
+        "FMA8531",
+        "FMA8532",
+        "FMA8533",
+        "FMA8534",
+        "FMA9165",
+        "FMA9187",
+        "FMA9209",
+        "FMA9248",
+        "FMA9922",
+        "FMA9945",
+        "FMA9968",
+        "FMA9991"
+      ],
+      "landmarks": [
+        {
+          "name": "Левая грудинная опора",
+          "center": [
+            0.022822777777777782,
+            0.11905222222222227,
+            0.03481006661666668
+          ],
+          "surface": "Рукоятка грудины",
+          "connects": "Левая ключица"
+        },
+        {
+          "name": "Правая грудинная опора",
+          "center": [
+            -0.022228554166666664,
+            0.11930222222222225,
+            0.035328677727777785
+          ],
+          "surface": "Рукоятка грудины",
+          "connects": "Правая ключица"
+        }
+      ],
+      "levels": [
+        {
+          "file": "rib_cage-0.kafmesh",
+          "vertices": 111204,
+          "quads": 0,
+          "triangle_faces": 222200,
+          "triangles": 222200,
+          "sample_count": 0,
+          "mean_mm": 0.0,
+          "p95_mm": 0.0,
+          "max_sample_mm": 0.0,
+          "max_vertex_mm": 0.0,
+          "area_m2": 0.36949623751401955,
+          "sum_closed_volume_m3": 0.0009860771590415225,
+          "closed_components": 53,
+          "source_components": 53,
+          "tri_quality_p05": 0.20109535454587799,
+          "tri_quality_median": 0.6455295384416955
+        },
+        {
+          "file": "rib_cage-1.kafmesh",
+          "vertices": 37002,
+          "quads": 17333,
+          "triangle_faces": 39130,
+          "triangles": 73796,
+          "sample_count": 32138,
+          "mean_mm": 0.06837265701741707,
+          "p95_mm": 0.2235531589133797,
+          "max_sample_mm": 0.8318883769002646,
+          "max_vertex_mm": 0.5640956202690107,
+          "area_m2": 0.37095426114477764,
+          "sum_closed_volume_m3": 0.0009792536777052292,
+          "closed_components": 53,
+          "source_components": 53,
+          "tri_quality_p05": 0.1317809098838962,
+          "tri_quality_median": 0.5216376604594541
+        },
+        {
+          "file": "rib_cage-2.kafmesh",
+          "vertices": 14066,
+          "quads": 6416,
+          "triangle_faces": 15092,
+          "triangles": 27924,
+          "sample_count": 32138,
+          "mean_mm": 0.20019589271859117,
+          "p95_mm": 0.6380170152116492,
+          "max_sample_mm": 2.2644380452559223,
+          "max_vertex_mm": 1.813641519100337,
+          "area_m2": 0.3731418873421973,
+          "sum_closed_volume_m3": 0.0009559368285781375,
+          "closed_components": 53,
+          "source_components": 53,
+          "tri_quality_p05": 0.14677005446879274,
+          "tri_quality_median": 0.5640291740686124
+        }
+      ]
+    }
+  },
+  "preparation": {
+    "fast-simplification": "0.2.0",
+    "trimesh": "5.2.2",
+    "numpy": "2.5.5",
+    "deviation": "bilateral area-weighted nearest-triangle samples per component"
+  }
+}

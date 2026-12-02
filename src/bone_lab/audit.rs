@@ -7,6 +7,8 @@ struct Capture {
     pitch: f32,
     grid: bool,
     name: String,
+    overlay: bool,
+    deviations: bool,
 }
 
 pub(super) struct Audit {
@@ -21,22 +23,34 @@ pub(super) struct Audit {
 impl Audit {
     pub fn new(output: PathBuf) -> Self {
         let mut shots = std::collections::VecDeque::new();
-        for (index, name) in ["humerus", "scapula", "clavicle", "rib-cage", "thorax-shell"]
+        for (index, name) in ["humerus", "scapula", "clavicle", "rib-cage"]
             .into_iter()
             .enumerate()
         {
-            for (view, yaw, pitch, grid) in [
-                ("front", 0., 0., false),
-                ("side", std::f32::consts::FRAC_PI_2, 0., true),
-                ("rear", std::f32::consts::PI, 0., false),
-                ("oblique", 0.53, 0.42, true),
-            ] {
+            for lod in 0..3 {
+                for (view, grid) in [("solid", false), ("wire", true)] {
+                    shots.push_back(Capture {
+                        template: Some(index * 3 + lod),
+                        yaw: 0.23,
+                        pitch: 0.07,
+                        grid,
+                        name: format!("{name}-lod{lod}-{view}"),
+                        overlay: false,
+                        deviations: false,
+                    });
+                }
+            }
+            for (view, overlay, deviations) in
+                [("overlay", true, false), ("deviation", false, true)]
+            {
                 shots.push_back(Capture {
-                    template: Some(index),
-                    yaw,
-                    pitch,
-                    grid,
+                    template: Some(index * 3 + 2),
+                    yaw: 0.23,
+                    pitch: 0.07,
+                    grid: false,
                     name: format!("{name}-{view}"),
+                    overlay,
+                    deviations,
                 });
             }
         }
@@ -51,6 +65,8 @@ impl Audit {
                 pitch,
                 grid,
                 name: name.into(),
+                overlay: false,
+                deviations: false,
             });
         }
         Self {
@@ -125,11 +141,22 @@ impl Audit {
             lab.selected = Some(1);
             lab.isolated = false;
             lab.grid = shot.grid;
+            lab.overlay = shot.overlay;
+            lab.deviations = shot.deviations;
             lab.axes = false;
             lab.joints = false;
             lab.dirty = true;
             lab.view(shot.yaw, shot.pitch, false);
             lab.frame_scene();
+            if let Some(index) = shot.template {
+                // All comparisons use the LOD 0 bounds, also used to center its
+                // descendants. Decimation must not alter viewport framing.
+                let source = &lab.templates[(index / 3) * 3];
+                let lo = source.points.iter().copied().reduce(Vec3::min).unwrap();
+                let hi = source.points.iter().copied().reduce(Vec3::max).unwrap();
+                lab.camera
+                    .frame((lo + hi) * 0.5, (hi - lo).max_element() * 0.49);
+            }
             ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(egui::UserData::new(
                 shot.name.clone(),
             )));

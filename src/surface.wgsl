@@ -489,7 +489,12 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
     let polygon_lines = max(polygon_edges.x, max(polygon_edges.y, polygon_edges.z));
     let model_lines = select(1.0 - smoothstep(0.08, 0.8, edge_px), polygon_lines, camera.details.z > 1.5);
     let grid = select(max(lines.x, lines.y), model_lines, body);
-    let linear = mix(color, vec3(0.035, 0.02, 0.019), grid * camera.eye_and_grid.w * 0.79);
+    var linear = mix(color, vec3(0.035, 0.02, 0.019), grid * camera.eye_and_grid.w * 0.79);
+    // Anatomical Bone Lab reserves a negative edge marker for the reference mesh.
+    if in.edge_and_mask.x < -0.5 {
+        if polygon_lines < 0.5 { discard; }
+        linear = vec3(0.075, 0.73, 0.94);
+    }
     let encoded = select(1.055 * pow(linear, vec3(1.0 / 2.4)) - 0.055, linear * 12.92,
         linear <= vec3(0.0031308));
     if material.controls.x > 0.5 && opacity < material.pbr.w { discard; }

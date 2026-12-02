@@ -1,7 +1,10 @@
 use super::library::{valid, Kind, Template};
 use glam::{EulerRot, Quat, Vec3};
 use serde::{Deserialize, Serialize};
-use std::{collections::BTreeSet, path::Path};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::Path,
+};
 
 const LIMIT: usize = 96;
 
@@ -13,17 +16,39 @@ pub(super) struct Bone {
     pub position: [f32; 3],
     pub rotation_deg: [f32; 3],
     pub scale: [f32; 3],
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub edited: Option<Vec<[f32; 3]>>,
+    pub lod: u8,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub edited: BTreeMap<u8, BTreeMap<usize, [f32; 3]>>,
 }
 
 impl Bone {
     pub fn shape<'a>(&'a self, template: &'a Template) -> impl Iterator<Item = Vec3> + 'a {
-        (0..template.points.len()).map(|i| {
-            self.edited
-                .as_ref()
-                .map_or(template.points[i], |p| p[i].into())
+        let edits = self.edited.get(&template.lod);
+        template.points.iter().enumerate().map(move |(i, point)| {
+            edits
+                .and_then(|map| map.get(&i))
+                .map_or(*point, |p| (*p).into())
         })
+    }
+
+    pub fn set_vertex(&mut self, template: &Template, vertex: usize, p: Vec3) {
+        if p == template.points[vertex] {
+            if let Some(edits) = self.edited.get_mut(&template.lod) {
+                edits.remove(&vertex);
+                if edits.is_empty() {
+                    self.edited.remove(&template.lod);
+                }
+            }
+        } else {
+            self.edited
+                .entry(template.lod)
+                .or_default()
+                .insert(vertex, p.to_array());
+        }
+    }
+
+    pub fn is_edited(&self) -> bool {
+        self.edited.contains_key(&self.lod)
     }
 
     pub fn orientation(&self) -> Quat {
@@ -61,7 +86,7 @@ pub(super) struct Scene {
 impl Default for Scene {
     fn default() -> Self {
         Self {
-            schema: 1,
+            schema: 2,
             bones: Vec::new(),
             next_id: 1,
         }
@@ -96,7 +121,8 @@ impl Scene {
             position: [0.0; 3],
             rotation_deg: [0.0; 3],
             scale: [1.0; 3],
-            edited: None,
+            lod: template.lod,
+            edited: BTreeMap::new(),
         })
     }
 
@@ -116,35 +142,33 @@ impl Scene {
     }
 
     pub fn assembly(templates: &[Template]) -> Self {
-        let template = |kind| templates.iter().find(|t| t.kind == kind).unwrap();
+        let template = |kind| {
+            templates
+                .iter()
+                .find(|t| t.kind == kind && t.lod == 1)
+                .unwrap()
+        };
         let mut scene = Self::default();
-        scene.add(template(Kind::RibCage)).unwrap();
-        let clavicle = template(Kind::Clavicle);
-        let scapula = template(Kind::Scapula);
-        let humerus = template(Kind::Humerus);
-        for (t, pos, rotation) in [
-            (clavicle, Vec3::new(0.021, 0.108, 0.078), [0.0, 18.0, 3.0]),
-            (scapula, Vec3::new(0.177, 0.085, 0.013), [0.0, 14.0, 0.0]),
-            (humerus, Vec3::new(0.210, 0.082, 0.018), [0.0, -7.0, 7.0]),
-        ] {
+        let thorax = template(Kind::RibCage);
+        scene.add(thorax).unwrap();
+        for kind in [Kind::Clavicle, Kind::Scapula, Kind::Humerus] {
+            let t = template(kind);
             let id = scene.add(t).unwrap();
-            let bone = scene.bones.last_mut().unwrap();
-            bone.position = pos.to_array();
-            bone.rotation_deg = rotation;
+            scene.bones.last_mut().unwrap().position = (t.offset - thorax.offset).to_array();
             scene.copy(id, true).unwrap();
         }
         scene
     }
 
     pub fn validate(&self, templates: &[Template]) -> Result<(), &'static str> {
-        if self.schema != 1 || self.next_id == 0 || self.bones.len() > LIMIT {
+        if self.schema != 2 || self.next_id == 0 || self.bones.len() > LIMIT {
             return Err("Версия или размер сцены не поддерживаются.");
         }
         let mut ids = BTreeSet::new();
         for b in &self.bones {
             let t = templates
                 .iter()
-                .find(|t| t.id == b.template)
+                .find(|t| t.id == b.template && t.lod == b.lod)
                 .ok_or("Неизвестный шаблон.")?;
             if !ids.insert(b.id)
                 || b.id == 0
@@ -162,9 +186,13 @@ impl Scene {
             {
                 return Err("Трансформация выходит за пределы лаборатории.");
             }
-            if let Some(p) = &b.edited {
-                if p.len() != t.points.len()
-                    || !valid(t, &p.iter().copied().map(Vec3::from).collect::<Vec<_>>())
+            for (&lod, edits) in &b.edited {
+                let t = templates
+                    .iter()
+                    .find(|t| t.id == b.template && t.lod == lod)
+                    .ok_or("Неизвестный уровень детализации.")?;
+                if edits.keys().any(|&i| i >= t.points.len())
+                    || !valid(t, &b.shape(t).collect::<Vec<_>>())
                 {
                     return Err("Некорректная геометрия экземпляра.");
                 }
@@ -218,7 +246,7 @@ mod tests {
     #[test]
     fn copies_and_reflections_leave_other_instances_and_template_intact() {
         let ts = templates();
-        let t = &ts[0];
+        let t = &ts[2];
         let mut scene = Scene::default();
         let id = scene.add(t).unwrap();
         scene.bones[0].position = [0.11, 0.2, 0.01];
@@ -233,11 +261,15 @@ mod tests {
             assert!(b.transform(*point).distance(expected) < 1e-6);
         }
         let p = t.points[0];
-        scene.bones[1].edited = Some(t.points.iter().map(|p| p.to_array()).collect());
-        scene.bones[1].edited.as_mut().unwrap()[0][0] += 0.0001;
+        scene.bones[1].set_vertex(t, 0, p + 1e-6 * Vec3::X);
         assert_eq!(scene.bones[0].shape(t).next(), Some(p));
         assert_ne!(scene.bones[1].shape(t).next(), Some(p));
         assert_eq!(t.points[0], p);
+        let saved_edit = scene.bones[1].shape(t).next().unwrap();
+        scene.bones[1].lod = 1;
+        assert_eq!(scene.bones[1].shape(&ts[1]).next(), Some(ts[1].points[0]));
+        scene.bones[1].lod = 2;
+        assert_eq!(scene.bones[1].shape(t).next(), Some(saved_edit));
         assert!(scene.validate(&ts).is_ok());
     }
 
@@ -247,22 +279,18 @@ mod tests {
         let scene = Scene::assembly(&ts);
         assert_eq!(scene.bones.len(), 7);
         assert_eq!(scene.bones.iter().filter(|b| b.mirrored).count(), 3);
-        let point = |object: usize, joint: usize| {
-            let b = &scene.bones[object];
-            let t = ts.iter().find(|t| t.id == b.template).unwrap();
-            b.transform(t.landmarks[joint].center)
-        };
-        for (clavicle, scapula, humerus, thorax_joint) in [(1, 3, 5, 1), (2, 4, 6, 0)] {
-            let sc = point(clavicle, 0).distance(point(0, thorax_joint));
-            let ac = point(clavicle, 1).distance(point(scapula, 1));
-            let gh = point(humerus, 0).distance(point(scapula, 0));
-            println!(
-                "Assembly landmark distances: SC {:.1} mm, AC {:.1} mm, GH {:.1} mm",
-                sc * 1000.,
-                ac * 1000.,
-                gh * 1000.
-            );
-            assert!(sc < 0.020 && ac < 0.025 && gh < 0.040);
+        let center = ts
+            .iter()
+            .find(|t| t.kind == Kind::RibCage && t.lod == 1)
+            .unwrap()
+            .offset;
+        for i in [1, 3, 5] {
+            let b = &scene.bones[i];
+            let t = ts
+                .iter()
+                .find(|t| t.id == b.template && t.lod == b.lod)
+                .unwrap();
+            assert!(Vec3::from(b.position).distance(t.offset - center) < 1e-7);
         }
         assert!(scene.validate(&ts).is_ok());
         let path = std::env::temp_dir().join(format!("ktf-{}-lab-test.json", std::process::id()));

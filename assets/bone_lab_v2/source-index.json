@@ -1,0 +1,342 @@
+{
+  "url": "https://dbarchive.biosciencedbc.jp/data/bodyparts3d/LATEST/isa_BP3D_4.0_obj_99.zip",
+  "archive_etag": "\"881b153-6613cce719e43\"",
+  "parts": {
+    "FMA7486": {
+      "name": "manubrium",
+      "archive_member": "isa_BP3D_4.0_obj_99/FJ3290.obj",
+      "sha256": "fd9f0dcab9fdae1597cde487da73ef343c419b1e4370bb629467fe1c4634885d",
+      "bytes": 164517
+    },
+    "FMA7487": {
+      "name": "body of sternum",
+      "archive_member": "isa_BP3D_4.0_obj_99/FJ3178.obj",
+      "sha256": "7ad309b437d13f6702b40cc33e263612c4fa106c61ea7ce7e11a281e09cf1d1e",
+      "bytes": 374054
+    },
+    "FMA7488": {
+      "name": "xiphoid process",
+      "archive_member": "isa_BP3D_4.0_obj_99/FJ3153.obj",
+      "sha256": "a14b503062f37e2d255ba6acc0d2d03cb591183c87424d08fc735c2588a1322c",
+      "bytes": 56024
+    },
+    "FMA7857": {
+      "name": "right first rib",
+      "archive_member": "isa_BP3D_4.0_obj_99/FJ3334.obj",
+      "sha256": "b3254e2f14c2a1fc1d50f0bf6c7e9e129660f25041bf718b25d65207d0449546",
+      "bytes": 202105
+    },
+    "FMA7875": {
+      "name": "right first costal cartilage",
+      "archive_member": "isa_BP3D_4.0_obj_99/FJ3333.obj",
+      "sha256": "18972b01ced6955025d570c0ae833b07a682350f8374f39b6757a8d7503272bc",
+      "bytes": 45358
+    },
+    "FMA7882": {
+      "name": "right second rib",
+      "archive_member": "isa_BP3D_4.0_obj_99/FJ3336.obj",
+      "sha256": "cfa4f94f9073bb985b6e6148e731c9c3d02dea45357f7e39224fcb306a320b16",
+      "bytes": 358109
+    },
+    "FMA7886": {
+      "name": "right second costal cartilage",
+      "archive_member": "isa_BP3D_4.0_obj_99/FJ3335.obj",
+      "sha256": "41fe6eb9b897489ac1698a07149f47b7090ce5bf919219a961d9ae41acf4aeb6",
+      "bytes": 41777
+    },
+    "FMA7909": {
+      "name": "right third rib",
+      "archive_member": "isa_BP3D_4.0_obj_99/FJ3338.obj",
+      "sha256": "307c6b2ea36344564e890da33a1e0de509c9cf2f5e4006980353b19cd7474a01",
+      "bytes": 463287
+    },
+    "FMA7913": {
+      "name": "right third costal cartilage",
+      "archive_member": "isa_BP3D_4.0_obj_99/FJ3337.obj",
+      "sha256": "2f0f4b47e8134c80171e0b1497026df7a05d0572d1fcaa98bb2e9b15f9bd8242",
+      "bytes": 41886
+    },
+    "FMA7957": {
+      "name": "right fourth rib",
+      "archive_member": "isa_BP3D_4.0_obj_99/FJ3340.obj",
+      "sha256": "5c56efeebfecbf2f113ae297309cf9641a324f7833375edfcc571528a4f36c71",
+      "bytes": 567197
+    },
+    "FMA7976": {
+      "name": "right fourth costal cartilage",
+      "archive_member": "isa_BP3D_4.0_obj_99/FJ3339.obj",
+      "sha256": "fff2648458921eda01a5af3c01352b6cf28133326b0d425a48e72388d9d630dd",
+      "bytes": 43387
+    },
+    "FMA7987": {
+      "name": "left first rib",
+      "archive_member": "isa_BP3D_4.0_obj_99/FJ3228.obj",
+      "sha256": "06fcc4eb9401d9b51aa74da542472f2e802972e195884139b6120de081b100e3",
+      "bytes": 200609
+    },
+    "FMA8005": {
+      "name": "left first costal cartilage",
+      "archive_member": "isa_BP3D_4.0_obj_99/FJ3239.obj",
+      "sha256": "b357978932fc61613563bde78ce9b6fdfde1e2b716ccc163058e73e1b72c6b67",
+      "bytes": 42549
+    },
+    "FMA8012": {
+      "name": "left second rib",
+      "archive_member": "isa_BP3D_4.0_obj_99/FJ3229.obj",
+      "sha256": "7395bf5d26a1566fcde38d41760d524f35984b6ed079d1f9c191820ad12c3dc8",
+      "bytes": 354992
+    },
+    "FMA8031": {
+      "name": "left second costal cartilage",
+      "archive_member": "isa_BP3D_4.0_obj_99/FJ3242.obj",
+      "sha256": "acc7800eb8b64b8563d5eb54e9e734f8e8f24aa70d2fbf4205ed56763a1ca62e",
+      "bytes": 35959
+    },
+    "FMA8039": {
+      "name": "left third rib",
+      "archive_member": "isa_BP3D_4.0_obj_99/FJ3230.obj",
+      "sha256": "21aec4af885d5c16c930fd2cbc4477c93d9532340ded44af6dbd987afb5cd983",
+      "bytes": 459794
+    },
+    "FMA8058": {
+      "name": "left third costal cartilage",
+      "archive_member": "isa_BP3D_4.0_obj_99/FJ3245.obj",
+      "sha256": "a14c6103376e25fc031f36b8a46be6dfa7c509dfa6bfe31e2cc8fc944a8ae2c5",
+      "bytes": 36361
+    },
+    "FMA8066": {
+      "name": "right fifth rib",
+      "archive_member": "isa_BP3D_4.0_obj_99/FJ3342.obj",
+      "sha256": "90561ea398eefa882c9bb8ba7353900eeeb4b82ea63e126481f5eed2e03eb421",
+      "bytes": 626935
+    },
+    "FMA8070": {
+      "name": "right fifth costal cartilage",
+      "archive_member": "isa_BP3D_4.0_obj_99/FJ3341.obj",
+      "sha256": "d03b42afbefd6eb88d60f8427871b4bf6794a11de4c0413d7c85e0fab6b2e2ac",
+      "bytes": 72936
+    },
+    "FMA8093": {
+      "name": "left fifth rib",
+      "archive_member": "isa_BP3D_4.0_obj_99/FJ3232.obj",
+      "sha256": "79109c7b5b37b22875c0cd2289e0f1a9f4beb9110c1ea0a0eb412134a3dadf45",
+      "bytes": 622149
+    },
+    "FMA8112": {
+      "name": "left fifth costal cartilage",
+      "archive_member": "isa_BP3D_4.0_obj_99/FJ3251.obj",
+      "sha256": "d4abee3bd3ed7a384c15deeafb257110fba9d3304d2df5f066239def4bea63c6",
+      "bytes": 66291
+    },
+    "FMA8148": {
+      "name": "left fourth rib",
+      "archive_member": "isa_BP3D_4.0_obj_99/FJ3231.obj",
+      "sha256": "a62be970d4b6d1d7b9cb976709809572ee9187f2eae102ef1e15e1312cc65af2",
+      "bytes": 564296
+    },
+    "FMA8167": {
+      "name": "left fourth costal cartilage",
+      "archive_member": "isa_BP3D_4.0_obj_99/FJ3248.obj",
+      "sha256": "d137fd3545111c47bfd770a6b4d499bb8ea1a84c77213418e6a6a6ed21b5ec53",
+      "bytes": 40484
+    },
+    "FMA8175": {
+      "name": "right sixth rib",
+      "archive_member": "isa_BP3D_4.0_obj_99/FJ3344.obj",
+      "sha256": "7837a7af4e1d0d88f5641d586b46eec12f187777a2a1a68091b8ac712fe9fd52",
+      "bytes": 661606
+    },
+    "FMA8194": {
+      "name": "right sixth costal cartilage",
+      "archive_member": "isa_BP3D_4.0_obj_99/FJ3343.obj",
+      "sha256": "1899c1c68d67ee20ddb8c5c56ae4123e86f2381560778e459ba9be960091fe25",
+      "bytes": 103264
+    },
+    "FMA8202": {
+      "name": "left sixth rib",
+      "archive_member": "isa_BP3D_4.0_obj_99/FJ3233.obj",
+      "sha256": "18ddcbf7b7dd6305e1f81e31d043eae9d91aec59494cc6521e790227557da38f",
+      "bytes": 657071
+    },
+    "FMA8221": {
+      "name": "left sixth costal cartilage",
+      "archive_member": "isa_BP3D_4.0_obj_99/FJ3254.obj",
+      "sha256": "3a362ca585fe9c186ca0ce3a83b1db9834c13586b4ac2cbe39b7d2e8a515ab4b",
+      "bytes": 91454
+    },
+    "FMA8229": {
+      "name": "right seventh rib",
+      "archive_member": "isa_BP3D_4.0_obj_99/FJ3346.obj",
+      "sha256": "3c1ce1c3cd41eff22f3afeb17f5fb99c19ab258410933e4a3eec66d51dc8bdc1",
+      "bytes": 647191
+    },
+    "FMA8248": {
+      "name": "right seventh costal cartilage",
+      "archive_member": "isa_BP3D_4.0_obj_99/FJ3345.obj",
+      "sha256": "0050053b3b1ccd535dbcc6069ce63273fc7c8acf4861d79f8bc60822ca71da4d",
+      "bytes": 167326
+    },
+    "FMA8256": {
+      "name": "left seventh rib",
+      "archive_member": "isa_BP3D_4.0_obj_99/FJ3234.obj",
+      "sha256": "b4d0f8501401734d893a595a1177d5820d3e240d9a4354f75629ecd2fe567bdf",
+      "bytes": 642169
+    },
+    "FMA8275": {
+      "name": "left seventh costal cartilage",
+      "archive_member": "isa_BP3D_4.0_obj_99/FJ3255.obj",
+      "sha256": "8899bcc08d2e42d0a51e363c66a88a1a6844c8c361df0d1d7c70326da1c2b133",
+      "bytes": 150638
+    },
+    "FMA8283": {
+      "name": "right eighth rib",
+      "archive_member": "isa_BP3D_4.0_obj_99/FJ3347.obj",
+      "sha256": "25a1f06af1cd2c5fb2d199c4752d0574ff13f78f7ee3cf4bf8d7284fbcf9363d",
+      "bytes": 535543
+    },
+    "FMA8310": {
+      "name": "left eighth rib",
+      "archive_member": "isa_BP3D_4.0_obj_99/FJ3235.obj",
+      "sha256": "d8a98f365513bce1e8ec39c03c08caa7336834dcd8fee4ec27e5653a8a430cf8",
+      "bytes": 532545
+    },
+    "FMA8364": {
+      "name": "right ninth rib",
+      "archive_member": "isa_BP3D_4.0_obj_99/FJ3348.obj",
+      "sha256": "2a06dd17b40f68da73cbd79ab7b8a3b08a072bdd56c6db556b989fbbabe03e96",
+      "bytes": 484961
+    },
+    "FMA8391": {
+      "name": "left ninth rib",
+      "archive_member": "isa_BP3D_4.0_obj_99/FJ3236.obj",
+      "sha256": "928099a31843ca35aeb23a6b3178a15d14141dae09f8aea35f44de09aa6501d2",
+      "bytes": 481549
+    },
+    "FMA8445": {
+      "name": "right tenth rib",
+      "archive_member": "isa_BP3D_4.0_obj_99/FJ3330.obj",
+      "sha256": "872bd03fae32deb848b3b7d017f4ca13126178202af0bcc50b4037ed450b0506",
+      "bytes": 434568
+    },
+    "FMA8472": {
+      "name": "left tenth rib",
+      "archive_member": "isa_BP3D_4.0_obj_99/FJ3225.obj",
+      "sha256": "a4474515be81af5e910c3a61da4adfbba646f06def095e9d84da79c9125e07e0",
+      "bytes": 431938
+    },
+    "FMA8531": {
+      "name": "right eleventh rib",
+      "archive_member": "isa_BP3D_4.0_obj_99/FJ3331.obj",
+      "sha256": "1a5c95ff93289cfff1f4a9384e181dc61cc4ec92c4f96943994354803d68ac0d",
+      "bytes": 306482
+    },
+    "FMA8532": {
+      "name": "left eleventh rib",
+      "archive_member": "isa_BP3D_4.0_obj_99/FJ3226.obj",
+      "sha256": "cddd6daee1d3b37dc84396c248ad0453bdfb209393830ff59f89c23c6ac25d7f",
+      "bytes": 304036
+    },
+    "FMA8533": {
+      "name": "right twelfth rib",
+      "archive_member": "isa_BP3D_4.0_obj_99/FJ3332.obj",
+      "sha256": "e21989baa411409bea7a0640c27b434d0b766dc14cf1e43460a6790d6060311e",
+      "bytes": 172153
+    },
+    "FMA8534": {
+      "name": "left twelfth rib",
+      "archive_member": "isa_BP3D_4.0_obj_99/FJ3227.obj",
+      "sha256": "eb3a33c153323c7d37498e46a8c899357e0ea8834b094f47fb7d39f60af22b07",
+      "bytes": 170753
+    },
+    "FMA9165": {
+      "name": "first thoracic vertebra",
+      "archive_member": "isa_BP3D_4.0_obj_99/FJ3158.obj",
+      "sha256": "f34077d619b91edf22712aa7b5471484ac320d7743568a1ce51ee7cd5c47e4b5",
+      "bytes": 113937
+    },
+    "FMA9187": {
+      "name": "second thoracic vertebra",
+      "archive_member": "isa_BP3D_4.0_obj_99/FJ3160.obj",
+      "sha256": "f073643171dd777056cb7e05d09faa36c17ed15b9478694e97d6d674d74a6d81",
+      "bytes": 126335
+    },
+    "FMA9209": {
+      "name": "third thoracic vertebra",
+      "archive_member": "isa_BP3D_4.0_obj_99/FJ3163.obj",
+      "sha256": "07154bd47487450ee094ffeccb8f3d92dba6a7c6601e4826c1e7d58b5c7acd22",
+      "bytes": 130299
+    },
+    "FMA9248": {
+      "name": "fourth thoracic vertebra",
+      "archive_member": "isa_BP3D_4.0_obj_99/FJ3166.obj",
+      "sha256": "23fcfc3e97b1b18367ee141ef5a2e265044b1018cdd4341029b78d6eb05badee",
+      "bytes": 133640
+    },
+    "FMA9922": {
+      "name": "fifth thoracic vertebra",
+      "archive_member": "isa_BP3D_4.0_obj_99/FJ3169.obj",
+      "sha256": "6b2fa54b0dd7c41403f7b64a53264e23f48f41e8dea00a2993cacee5f3e6ec9b",
+      "bytes": 147676
+    },
+    "FMA9945": {
+      "name": "sixth thoracic vertebra",
+      "archive_member": "isa_BP3D_4.0_obj_99/FJ3171.obj",
+      "sha256": "4c4fe83547c2c85dc25dcf8ab69e5af9fabbe2c407178f1c055c1a790112419d",
+      "bytes": 148853
+    },
+    "FMA9968": {
+      "name": "seventh thoracic vertebra",
+      "archive_member": "isa_BP3D_4.0_obj_99/FJ3173.obj",
+      "sha256": "231ec79a0e99f172536ab413c163dc072f7c00e86f1ed89e5de1a44c4c57a779",
+      "bytes": 167377
+    },
+    "FMA9991": {
+      "name": "eighth thoracic vertebra",
+      "archive_member": "isa_BP3D_4.0_obj_99/FJ3174.obj",
+      "sha256": "90c43472657c170eca1a01760b3a40afb7c0577e8e18ead389816243f8dab1cc",
+      "bytes": 157204
+    },
+    "FMA10014": {
+      "name": "ninth thoracic vertebra",
+      "archive_member": "isa_BP3D_4.0_obj_99/FJ3175.obj",
+      "sha256": "ecdb3e45ee8a4d435d2e56b4489e776ff9ab02ecfcea36b97139a190fa6f4b74",
+      "bytes": 165880
+    },
+    "FMA10037": {
+      "name": "tenth thoracic vertebra",
+      "archive_member": "isa_BP3D_4.0_obj_99/FJ3154.obj",
+      "sha256": "e54e7d7667d4ca3b06c895681f3b0b3a3dfc3a822c84cef32bb593d39a734a0b",
+      "bytes": 181436
+    },
+    "FMA10059": {
+      "name": "eleventh thoracic vertebra",
+      "archive_member": "isa_BP3D_4.0_obj_99/FJ3155.obj",
+      "sha256": "8f0bde79d7d9b7a3951e139f3065a99f64e0d708a5906dd52ce64a5c3ac94889",
+      "bytes": 177832
+    },
+    "FMA10081": {
+      "name": "twelfth thoracic vertebra",
+      "archive_member": "isa_BP3D_4.0_obj_99/FJ3156.obj",
+      "sha256": "9cebb1cbab90e4c9a89613bb5e2a3f8a494cb1fed463582393ef788ecedc17d1",
+      "bytes": 181415
+    },
+    "FMA13323": {
+      "name": "left clavicle",
+      "archive_member": "isa_BP3D_4.0_obj_99/FJ3237.obj",
+      "sha256": "a9559c1f35bcbc65a48924a30528144946e1eb7b342e67e969e7f2a3db0f327d",
+      "bytes": 69471
+    },
+    "FMA13396": {
+      "name": "left scapula",
+      "archive_member": "isa_BP3D_4.0_obj_99/FJ3279.obj",
+      "sha256": "b283897f55658f79e4836696759d81c00abe28297f4503c28f75ee9a8a9beb79",
+      "bytes": 1865500
+    },
+    "FMA23131": {
+      "name": "left humerus",
+      "archive_member": "isa_BP3D_4.0_obj_99/FJ3262.obj",
+      "sha256": "531b1494af8a64b4ba651544fc2f61af71150c0f88f1210b266f2f758ae0880c",
+      "bytes": 247191
+    }
+  }
+}

@@ -27,6 +27,7 @@ struct Part {
     vertices: Vec<Vertex>,
     local_normals: Vec<Vec3>,
     visible: bool,
+    deviation_view: bool,
 }
 
 #[derive(Default)]
@@ -50,6 +51,7 @@ impl Cache {
         &mut self,
         meshes: impl Iterator<Item = (usize, &'a Bone, &'a Template)>,
         count: usize,
+        deviation_view: bool,
     ) {
         self.vertices.clear();
         self.parts.resize_with(count, Part::default);
@@ -59,23 +61,32 @@ impl Cache {
         for (i, bone, t) in meshes {
             let part = &mut self.parts[i];
             part.visible = true;
-            if part.state.as_ref() != Some(bone) {
-                part.update(bone, t);
+            if part.state.as_ref() != Some(bone) || part.deviation_view != deviation_view {
+                part.update(bone, t, deviation_view);
             }
             self.vertices.extend_from_slice(&part.vertices);
         }
     }
+    pub fn append_reference(&mut self, bone: &Bone, source: &Template) {
+        let mut reference = bone.clone();
+        reference.lod = 0;
+        reference.edited.clear();
+        let mut part = Part::default();
+        part.update(&reference, source, false);
+        for vertex in &mut part.vertices {
+            vertex.edge_and_mask[0] = -1.0;
+        }
+        self.vertices.extend(part.vertices);
+    }
 }
 
 impl Part {
-    fn update(&mut self, bone: &Bone, t: &Template) {
+    fn update(&mut self, bone: &Bone, t: &Template, deviation_view: bool) {
         // KTF-DESIGN: immutable topology resides in Template. Object transforms
         // reuse local normals, with the inverse-transpose of the object scale.
-        if self
-            .state
-            .as_ref()
-            .is_none_or(|old| old.template != bone.template || old.edited != bone.edited)
-        {
+        if self.state.as_ref().is_none_or(|old| {
+            old.template != bone.template || old.lod != bone.lod || old.edited != bone.edited
+        }) {
             let local: Vec<_> = bone.shape(t).collect();
             self.local_normals.clear();
             self.local_normals.extend(t.triangles.iter().map(|ids| {
@@ -90,29 +101,35 @@ impl Part {
         self.points
             .extend(bone.shape(t).map(|p| offset + orientation * (scale * p)));
         self.vertices.clear();
-        for (i, &quad) in t.quads.iter().enumerate() {
-            let [a, b, c, d] = if bone.mirrored {
-                [quad[0], quad[3], quad[2], quad[1]]
+        for (face, &tri) in t.triangles.iter().enumerate() {
+            let mut ids = tri;
+            let mut wire = if face >= 2 * t.quads.len() {
+                [1.0; 3]
+            } else if face % 2 == 0 {
+                [1., 0., 1.]
             } else {
-                quad
+                [1., 1., 0.]
             };
-            for (j, (indices, wire)) in [([a, b, c], [1., 0., 1.]), ([a, c, d], [1., 1., 0.])]
-                .into_iter()
-                .enumerate()
-            {
-                let at = 2 * i + if bone.mirrored { 1 - j } else { j };
-                let normal = orientation * (self.local_normals[at] / scale).normalize_or_zero();
-                for (corner, position) in indices.map(|i| self.points[i]).into_iter().enumerate() {
-                    let mut v = Vertex::zeroed();
-                    v.position = position.into();
-                    v.normal = normal.into();
-                    v.edge_and_mask[1] = 0.5;
-                    v.dsn.rest_position = wire;
-                    v.optics[corner] = 1.0;
-                    self.vertices.push(v);
-                }
+            if bone.mirrored {
+                ids.swap(1, 2);
+                wire.swap(1, 2);
+            }
+            let normal = orientation * (self.local_normals[face] / scale).normalize_or_zero();
+            for (corner, id) in ids.into_iter().enumerate() {
+                let mut v = Vertex::zeroed();
+                v.position = self.points[id].to_array();
+                v.normal = normal.into();
+                v.edge_and_mask[1] = if deviation_view && !bone.is_edited() {
+                    0.5 + 0.5 * (t.deviation[id] / 0.002).clamp(0.0, 1.0)
+                } else {
+                    0.5
+                };
+                v.dsn.rest_position = wire;
+                v.optics[corner] = 1.0;
+                self.vertices.push(v);
             }
         }
+        self.deviation_view = deviation_view;
         self.state = Some(bone.clone());
     }
 }
@@ -133,6 +150,7 @@ mod tests {
         cache.update(
             scene.bones.iter().enumerate().map(|(i, b)| (i, b, &ts[0])),
             2,
+            false,
         );
         for tri in cache.vertices.chunks_exact(3) {
             let [a, b, c] = [0, 1, 2].map(|i| Vec3::from(tri[i].position));

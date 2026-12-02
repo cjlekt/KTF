@@ -1,0 +1,13 @@
+BodyParts3D, © The Database Center for Life Science licensed under CC Attribution 4.0 International.
+
+Source dataset: BodyParts3D 4.0, official LSDB archive.
+https://dbarchive.biosciencedbc.jp/en/bodyparts3d/download.html
+https://dbarchive.biosciencedbc.jp/en/bodyparts3d/lic.html
+
+License of the included adapted mesh data: CC BY 4.0 International.
+https://creativecommons.org/licenses/by/4.0/
+
+Changes: coordinate and scale conversion, recentering, seam welding,
+winding consistency, QEM decimation, coplanar quad pairing, and derived
+point-to-surface distance attributes. The source index identifies original
+archive members and their SHA-256 checksums. KAF source code remains separate.

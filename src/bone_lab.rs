@@ -64,6 +64,8 @@ struct Lab {
     selected: Option<u64>,
     isolated: bool,
     grid: bool,
+    overlay: bool,
+    deviations: bool,
     axes: bool,
     joints: bool,
     tool: Tool,
@@ -88,6 +90,8 @@ impl Lab {
             selected: Some(1),
             isolated: false,
             grid: false,
+            overlay: false,
+            deviations: false,
             axes: false,
             joints: false,
             tool: Tool::Select,
@@ -109,7 +113,7 @@ impl Lab {
     fn template(&self, bone: &Bone) -> &Template {
         self.templates
             .iter()
-            .find(|t| t.id == bone.template)
+            .find(|t| t.id == bone.template && t.lod == bone.lod)
             .expect("scene references library")
     }
 
@@ -122,7 +126,7 @@ impl Lab {
         if self.selected != id {
             self.vertex = None;
             self.selected = id;
-            self.dirty |= self.isolated;
+            self.dirty |= self.isolated || self.overlay;
         }
     }
 
@@ -181,13 +185,14 @@ impl Lab {
         ui.label(format!(
             "{} вершин · {} рёбер",
             t.points.len(),
-            t.edges.len()
+            t.edge_count
         ));
         ui.label(format!(
-            "{} квадов · {} треугольников",
+            "{} квадов · {} треугольных граней",
             t.quads.len(),
-            t.triangles.len()
+            t.stats.triangle_faces
         ));
+        ui.label(format!("{} треугольников в рендере", t.triangles.len()));
         let size = t.size * Vec3::from(b.scale) * 1000.0;
         ui.label(format!(
             "Габариты шаблона, мм: {:.0} × {:.0} × {:.0}",
@@ -195,7 +200,42 @@ impl Lab {
         ));
         let can_mirror = t.kind.bilateral();
         let id = b.id;
-        let points = self.vertex.map(|v| b.shape(t).nth(v).unwrap());
+        let points = self.vertex.and_then(|v| b.shape(t).nth(v));
+        let current_lod = b.lod;
+        let mut lod = current_lod;
+        let original = self
+            .templates
+            .iter()
+            .find(|other| other.id == t.id && other.lod == 0)
+            .unwrap();
+        ui.horizontal(|ui| {
+            for n in 0..3 {
+                ui.selectable_value(&mut lod, n, format!("LOD {n}"));
+            }
+        });
+        if current_lod > 0 {
+            ui.small(format!(
+                "Отклонение, мм: среднее {:.3} · P95 {:.3} · макс. выборки {:.3}",
+                t.stats.mean_mm, t.stats.p95_mm, t.stats.max_sample_mm
+            ));
+            let area = (t.stats.area_m2 / original.stats.area_m2 - 1.0) * 100.0;
+            let volume =
+                (t.stats.sum_closed_volume_m3 / original.stats.sum_closed_volume_m3 - 1.0) * 100.0;
+            ui.small(format!("Площадь {area:+.2} % · объём {volume:+.2} %"));
+            ui.small(format!(
+                "Замкнуто компонентов: {}/{}",
+                t.stats.closed_components, t.stats.source_components
+            ));
+            if b.is_edited() {
+                ui.small("Метрики исходного LOD · карта после правки скрыта");
+            }
+        }
+        if lod != current_lod {
+            self.scene.bones[i].lod = lod;
+            self.vertex = None;
+            self.dirty = true;
+            return;
+        }
         ui.separator();
         let b = &mut self.scene.bones[i];
         let vector = |ui: &mut egui::Ui,
@@ -239,8 +279,13 @@ impl Lab {
                 let mut candidate: Vec<_> = self.scene.bones[i].shape(t).collect();
                 candidate[vertex] = xyz.into();
                 if library::valid(t, &candidate) {
-                    self.scene.bones[i].edited =
-                        Some(candidate.iter().map(|p| p.to_array()).collect());
+                    let bone = &mut self.scene.bones[i];
+                    let id = self
+                        .templates
+                        .iter()
+                        .position(|t| t.id == bone.template && t.lod == bone.lod)
+                        .unwrap();
+                    bone.set_vertex(&self.templates[id], vertex, xyz.into());
                     self.status.clear();
                     self.dirty = true;
                 } else {
@@ -274,7 +319,7 @@ impl Lab {
             ui.separator();
             ui.collapsing("Суставные площадки", |ui| {
                 for j in &t.landmarks {
-                    ui.label(j.name);
+                    ui.label(&j.name);
                     ui.small(format!("{} → {}", j.surface, j.connects));
                 }
             });
@@ -283,7 +328,11 @@ impl Lab {
 
     fn sidebar(&mut self, ui: &mut egui::Ui) {
         ui.heading("Библиотека костей");
-        for i in 0..self.templates.len() {
+        ui.hyperlink_to(
+            "BodyParts3D 4.0 · CC BY 4.0",
+            "https://dbarchive.biosciencedbc.jp/en/bodyparts3d/lic.html",
+        );
+        for i in (1..self.templates.len()).step_by(3) {
             if ui
                 .button(self.templates[i].kind.name())
                 .on_hover_text("Добавить шаблон в сцену")
@@ -399,6 +448,12 @@ impl Lab {
         });
         ui.horizontal_wrapped(|ui| {
             ui.checkbox(&mut self.grid, "Сетка");
+            if ui.checkbox(&mut self.overlay, "Контур LOD 0").changed() {
+                self.dirty = true;
+            }
+            if ui.checkbox(&mut self.deviations, "Отклонения").changed() {
+                self.dirty = true;
+            }
             ui.checkbox(&mut self.axes, "Оси XYZ");
             ui.checkbox(&mut self.joints, "Суставы");
             if ui.checkbox(&mut self.isolated, "Изолировать").changed() {
@@ -418,9 +473,34 @@ impl Lab {
                 .iter()
                 .enumerate()
                 .filter(|(_, b)| !isolated || selected == Some(b.id))
-                .map(|(i, b)| (i, b, templates.iter().find(|t| t.id == b.template).unwrap())),
+                .map(|(i, b)| {
+                    (
+                        i,
+                        b,
+                        templates
+                            .iter()
+                            .find(|t| t.id == b.template && t.lod == b.lod)
+                            .unwrap(),
+                    )
+                }),
             self.scene.bones.len(),
+            self.deviations,
         );
+        if self.overlay {
+            if let Some(b) = self
+                .scene
+                .bones
+                .iter()
+                .find(|b| Some(b.id) == self.selected && b.lod != 0)
+            {
+                let t = self
+                    .templates
+                    .iter()
+                    .find(|t| t.id == b.template && t.lod == 0)
+                    .unwrap();
+                self.mesh.append_reference(b, t);
+            }
+        }
         self.dirty = false;
         let len = self.mesh.vertices.len();
         if len == 0 {
@@ -528,10 +608,11 @@ impl Lab {
             Tool::Vertex => {
                 if let Some(vertex) = drag.vertex {
                     let t = self.template(&next);
-                    let mut points: Vec<[f32; 3]> = next.shape(t).map(|p| p.to_array()).collect();
-                    points[vertex] =
-                        (Vec3::from(points[vertex]) + next.inverse_vector(offset)).into();
-                    next.edited = Some(points);
+                    let point = next.shape(t).nth(vertex);
+                    if let Some(point) = point {
+                        let p = point + next.inverse_vector(offset);
+                        next.set_vertex(t, vertex, p);
+                    }
                 }
             }
             Tool::Select => {}
@@ -673,13 +754,13 @@ impl Lab {
             if self.joints {
                 for joint in &t.landmarks {
                     for &face in &joint.faces {
-                        let quad = t.quads[face];
-                        for j in 0..4 {
-                            let a = drawing::screen(matrix, rect, self.mesh.points(i)[quad[j]]);
+                        let tri = t.triangles[face];
+                        for j in 0..3 {
+                            let a = drawing::screen(matrix, rect, self.mesh.points(i)[tri[j]]);
                             let b = drawing::screen(
                                 matrix,
                                 rect,
-                                self.mesh.points(i)[quad[(j + 1) % 4]],
+                                self.mesh.points(i)[tri[(j + 1) % 3]],
                             );
                             if let Some((a, b)) = a.zip(b) {
                                 painter.line_segment(
@@ -689,13 +770,15 @@ impl Lab {
                             }
                         }
                     }
-                    if let Some(p) = drawing::screen(matrix, rect, bone.transform(joint.center)) {
+                    if let Some(p) =
+                        drawing::screen(matrix, rect, bone.transform(joint.center.into()))
+                    {
                         painter.circle_filled(p, 4.0, Color32::LIGHT_BLUE);
                         if active {
                             painter.text(
                                 p + egui::vec2(6., -3.),
                                 egui::Align2::LEFT_BOTTOM,
-                                joint.name,
+                                &joint.name,
                                 egui::FontId::proportional(11.),
                                 Color32::LIGHT_BLUE,
                             );
@@ -719,7 +802,11 @@ impl Lab {
                 }
             }
         }
-        ui.small("СКМ — вращение · Shift+СКМ — панорама · Колесо — масштаб камеры");
+        if self.deviations {
+            ui.small("Отклонение вершин от LOD 0 · серый 0 мм → красный 2 мм и больше");
+        } else {
+            ui.small("СКМ — вращение · Shift+СКМ — панорама · Колесо — масштаб камеры");
+        }
     }
 }
 
