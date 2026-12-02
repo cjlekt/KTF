@@ -4,6 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 pub(super) const LEVEL_COUNT: usize = 4;
 pub(super) const ADAPTIVE: u8 = 3;
+pub(super) const AFR: u8 = 4;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Kind {
@@ -11,6 +12,7 @@ pub(super) enum Kind {
     Scapula,
     Clavicle,
     RibCage,
+    Rib,
 }
 
 impl Kind {
@@ -21,6 +23,7 @@ impl Kind {
             Self::Scapula => "Лопатка",
             Self::Clavicle => "Ключица",
             Self::RibCage => "Грудная клетка",
+            Self::Rib => "Правое VII ребро",
         }
     }
     pub fn id(self) -> &'static str {
@@ -29,10 +32,11 @@ impl Kind {
             Self::Scapula => "scapula",
             Self::Clavicle => "clavicle",
             Self::RibCage => "rib_cage",
+            Self::Rib => "rib",
         }
     }
     pub fn bilateral(self) -> bool {
-        self != Self::RibCage
+        matches!(self, Self::Humerus | Self::Scapula | Self::Clavicle)
     }
 }
 
@@ -83,6 +87,20 @@ struct ComparisonGroup {
     levels: [Stats; LEVEL_COUNT],
 }
 
+#[derive(Deserialize)]
+pub(super) struct Guides {
+    pub axis: [[f32; 3]; 2],
+    pub curve: Vec<[f32; 3]>,
+    pub sections: Vec<Vec<[f32; 3]>>,
+}
+
+#[derive(Deserialize)]
+struct Experiment {
+    offset: [f32; 3],
+    levels: Vec<Stats>,
+    guides: Guides,
+}
+
 pub(super) struct Template {
     pub id: &'static str,
     pub kind: Kind,
@@ -96,6 +114,7 @@ pub(super) struct Template {
     pub size: Vec3,
     pub landmarks: Vec<Landmark>,
     pub stats: Stats,
+    pub guides: Option<Guides>,
 }
 
 macro_rules! file {
@@ -119,6 +138,12 @@ macro_rules! adaptive {
             "-adaptive.kafmesh"
         ))
         .as_slice()
+    };
+}
+
+macro_rules! afr {
+    ($name:literal) => {
+        include_bytes!(concat!("../../assets/bone_lab_afr/", $name, ".kafmesh")).as_slice()
     };
 }
 
@@ -148,6 +173,7 @@ fn data(kind: Kind) -> [&'static [u8]; LEVEL_COUNT] {
             file!("rib_cage", "2"),
             adaptive!("rib_cage"),
         ],
+        Kind::Rib => unreachable!("single rib is loaded from the experiment"),
     }
 }
 
@@ -225,6 +251,7 @@ fn decode(bytes: &[u8], kind: Kind, lod: u8, record: &Group) -> Template {
         size,
         landmarks,
         stats,
+        guides: None,
     }
 }
 
@@ -241,7 +268,7 @@ pub(super) fn templates() -> Vec<Template> {
             .levels
             .push(comparison.groups[name].levels[ADAPTIVE as usize].clone());
     }
-    Kind::ALL
+    let mut templates: Vec<_> = Kind::ALL
         .into_iter()
         .flat_map(|kind| {
             let record = &manifest.groups[kind.id()];
@@ -250,7 +277,41 @@ pub(super) fn templates() -> Vec<Template> {
                 .enumerate()
                 .map(move |(lod, bytes)| decode(bytes, kind, lod as u8, record))
         })
-        .collect()
+        .collect();
+    let mut experiment: BTreeMap<String, Experiment> =
+        serde_json::from_str(include_str!("../../assets/bone_lab_afr/experiment.json"))
+            .expect("bundled AFR experiment");
+    let humerus = experiment.remove("humerus").unwrap();
+    let humerus_ref = &manifest.groups[Kind::Humerus.id()];
+    let atlas = Group {
+        offset: humerus.offset,
+        landmarks: humerus_ref.landmarks.clone(),
+        levels: humerus.levels,
+    };
+    let mut axial = decode(afr!("humerus-4"), Kind::Humerus, AFR, &atlas);
+    axial.guides = Some(humerus.guides);
+    templates.push(axial);
+
+    let rib = experiment.remove("rib").unwrap();
+    let atlas = Group {
+        offset: rib.offset,
+        landmarks: Vec::new(),
+        levels: rib.levels,
+    };
+    for (lod, bytes) in [
+        afr!("rib-0"),
+        afr!("rib-1"),
+        afr!("rib-2"),
+        afr!("rib-3"),
+        afr!("rib-4"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        templates.push(decode(bytes, Kind::Rib, lod as u8, &atlas));
+    }
+    templates.last_mut().unwrap().guides = Some(rib.guides);
+    templates
 }
 
 // Dense anatomical meshes can have existing intersections at segmentation
@@ -310,10 +371,49 @@ pub(super) fn valid(t: &Template, p: &[Vec3]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn afr_embeds_only_the_two_pilot_elements() {
+        let templates = templates();
+        let pilots: Vec<_> = templates.iter().filter(|t| t.lod == AFR).collect();
+        assert_eq!(
+            pilots.iter().map(|t| t.kind).collect::<Vec<_>>(),
+            [Kind::Humerus, Kind::Rib]
+        );
+        for pilot in pilots {
+            let levels: Vec<_> = templates
+                .iter()
+                .filter(|t| t.kind == pilot.kind)
+                .map(|t| t.lod)
+                .collect();
+            assert_eq!(levels, [0, 1, 2, ADAPTIVE, AFR]);
+            let guides = pilot.guides.as_ref().unwrap();
+            assert!(guides.curve.len() > 2);
+            assert!(guides.sections.len() > 2);
+            assert!(guides
+                .sections
+                .iter()
+                .all(|ring| ring.first() == ring.last()));
+            let mut winding = BTreeMap::<[usize; 2], (i32, u32)>::new();
+            for &[a, b, c] in &pilot.triangles {
+                let [p, q, r] = [a, b, c].map(|i| pilot.points[i]);
+                assert!((q - p).cross(r - p).length_squared() > 1e-27);
+                for (u, v) in [(a, b), (b, c), (c, a)] {
+                    let edge = winding.entry([u.min(v), u.max(v)]).or_default();
+                    edge.0 += if u < v { 1 } else { -1 };
+                    edge.1 += 1;
+                }
+            }
+            assert!(winding
+                .values()
+                .all(|&(balance, count)| count == 2 && balance == 0));
+        }
+    }
+
     #[test]
     fn embedded_levels_preserve_winding_and_reduce_triangle_count() {
         let ts = templates();
-        for group in ts.chunks_exact(LEVEL_COUNT) {
+        for group in ts[..Kind::ALL.len() * LEVEL_COUNT].chunks_exact(LEVEL_COUNT) {
             assert_eq!(group[0].lod, 0);
             for t in group {
                 assert_eq!(t.stats.triangles, t.triangles.len());

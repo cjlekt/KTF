@@ -10,7 +10,7 @@ use eframe::{
     egui_wgpu,
 };
 use glam::{Vec2, Vec3};
-use library::{Template, ADAPTIVE, LEVEL_COUNT};
+use library::{Guides, Kind, Template, ADAPTIVE, AFR};
 
 use crate::{
     camera::{plane_intersection, Camera},
@@ -70,6 +70,9 @@ struct Lab {
     overlay: bool,
     deviations: bool,
     axes: bool,
+    afr_axis: bool,
+    afr_curve: bool,
+    afr_sections: bool,
     joints: bool,
     tool: Tool,
     vertex: Option<usize>,
@@ -100,6 +103,9 @@ impl Lab {
             overlay: false,
             deviations: false,
             axes: false,
+            afr_axis: false,
+            afr_curve: false,
+            afr_sections: false,
             joints: false,
             tool: Tool::Select,
             vertex: None,
@@ -122,6 +128,14 @@ impl Lab {
             .iter()
             .find(|t| t.id == bone.template && t.lod == bone.lod)
             .expect("scene references library")
+    }
+
+    fn guides(&self, bone: &Bone) -> Option<&Guides> {
+        self.templates
+            .iter()
+            .find(|t| t.id == bone.template && t.lod == AFR)?
+            .guides
+            .as_ref()
     }
 
     fn view(&mut self, yaw: f32, pitch: f32, ortho: bool) {
@@ -186,6 +200,8 @@ impl Lab {
             } else {
                 "Левая"
             }
+        } else if t.kind == Kind::Rib {
+            "Правая"
         } else {
             "Центральная"
         });
@@ -216,14 +232,16 @@ impl Lab {
             .find(|other| other.id == t.id && other.lod == 0)
             .unwrap();
         ui.horizontal_wrapped(|ui| {
-            for n in 0..LEVEL_COUNT as u8 {
-                let name = match n {
+            for other in self.templates.iter().filter(|other| other.id == t.id) {
+                let name = match other.lod {
                     0 => "Исходная",
                     1 => "Предыдущая LOD 1",
                     2 => "Предыдущая LOD 2",
-                    _ => "Адаптивная",
+                    ADAPTIVE => "Адаптивная",
+                    AFR => "AFR",
+                    _ => unreachable!(),
                 };
-                ui.selectable_value(&mut lod, n, name);
+                ui.selectable_value(&mut lod, other.lod, name);
             }
         });
         if current_lod > 0 {
@@ -363,7 +381,10 @@ impl Lab {
             self.frame_scene();
         }
         let lod = if self.adaptive_group { ADAPTIVE } else { 1 };
-        for i in (lod as usize..self.templates.len()).step_by(LEVEL_COUNT) {
+        for i in 0..self.templates.len() {
+            if self.templates[i].lod != lod || self.templates[i].kind == Kind::Rib {
+                continue;
+            }
             if ui
                 .button(self.templates[i].kind.name())
                 .on_hover_text("Добавить шаблон в сцену")
@@ -376,6 +397,19 @@ impl Lab {
                     self.frame_scene();
                 }
             }
+        }
+        if ui.button("Правое VII ребро · AFR").clicked() {
+            let rib = self
+                .templates
+                .iter()
+                .find(|t| t.kind == Kind::Rib && t.lod == AFR)
+                .unwrap();
+            let result = self.scene.add(rib);
+            if result.is_ok() {
+                self.isolated = true;
+            }
+            self.result(result);
+            self.frame_scene();
         }
         ui.separator();
         ui.heading("Сцена");
@@ -492,6 +526,17 @@ impl Lab {
                 self.frame_scene();
             }
         });
+        if self
+            .selection()
+            .and_then(|i| self.guides(&self.scene.bones[i]))
+            .is_some()
+        {
+            ui.horizontal_wrapped(|ui| {
+                ui.checkbox(&mut self.afr_axis, "Главная ось AFR");
+                ui.checkbox(&mut self.afr_curve, "Центральная кривая AFR");
+                ui.checkbox(&mut self.afr_sections, "Сечения AFR");
+            });
+        }
     }
 
     fn rebuild(&mut self) {
@@ -759,6 +804,29 @@ impl Lab {
         {
             let active = self.selected == Some(bone.id);
             let t = self.template(bone);
+            if let Some(guides) = active.then(|| self.guides(bone)).flatten() {
+                let draw = |points: &[[f32; 3]], stroke| {
+                    for pair in points.windows(2) {
+                        let screen = |point: [f32; 3]| {
+                            drawing::screen(matrix, rect, bone.transform(point.into()))
+                        };
+                        if let Some((a, b)) = screen(pair[0]).zip(screen(pair[1])) {
+                            painter.line_segment([a, b], stroke);
+                        }
+                    }
+                };
+                if self.afr_sections {
+                    for section in &guides.sections {
+                        draw(section, Stroke::new(1.0_f32, Color32::LIGHT_BLUE));
+                    }
+                }
+                if self.afr_axis {
+                    draw(&guides.axis, Stroke::new(1.5_f32, Color32::LIGHT_RED));
+                }
+                if self.afr_curve {
+                    draw(&guides.curve, Stroke::new(2.0_f32, Color32::YELLOW));
+                }
+            }
             if active && self.axes {
                 let origin = Vec3::from(bone.position);
                 if let Some(p) = drawing::screen(matrix, rect, origin) {
