@@ -2,6 +2,9 @@ use glam::Vec3;
 use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet};
 
+pub(super) const LEVEL_COUNT: usize = 4;
+pub(super) const ADAPTIVE: u8 = 3;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Kind {
     Humerus,
@@ -62,12 +65,22 @@ pub(super) struct Stats {
 struct Group {
     offset: [f32; 3],
     landmarks: Vec<Landmark>,
-    levels: [Stats; 3],
+    levels: Vec<Stats>,
 }
 
 #[derive(Deserialize)]
 struct Manifest {
     groups: BTreeMap<String, Group>,
+}
+
+#[derive(Deserialize)]
+struct Comparison {
+    groups: BTreeMap<String, ComparisonGroup>,
+}
+
+#[derive(Deserialize)]
+struct ComparisonGroup {
+    levels: [Stats; LEVEL_COUNT],
 }
 
 pub(super) struct Template {
@@ -98,27 +111,42 @@ macro_rules! file {
     };
 }
 
-fn data(kind: Kind) -> [&'static [u8]; 3] {
+macro_rules! adaptive {
+    ($name:literal) => {
+        include_bytes!(concat!(
+            "../../assets/bone_lab_adaptive/",
+            $name,
+            "-adaptive.kafmesh"
+        ))
+        .as_slice()
+    };
+}
+
+fn data(kind: Kind) -> [&'static [u8]; LEVEL_COUNT] {
     match kind {
         Kind::Humerus => [
             file!("humerus", "0"),
             file!("humerus", "1"),
             file!("humerus", "2"),
+            adaptive!("humerus"),
         ],
         Kind::Scapula => [
             file!("scapula", "0"),
             file!("scapula", "1"),
             file!("scapula", "2"),
+            adaptive!("scapula"),
         ],
         Kind::Clavicle => [
             file!("clavicle", "0"),
             file!("clavicle", "1"),
             file!("clavicle", "2"),
+            adaptive!("clavicle"),
         ],
         Kind::RibCage => [
             file!("rib_cage", "0"),
             file!("rib_cage", "1"),
             file!("rib_cage", "2"),
+            adaptive!("rib_cage"),
         ],
     }
 }
@@ -201,9 +229,18 @@ fn decode(bytes: &[u8], kind: Kind, lod: u8, record: &Group) -> Template {
 }
 
 pub(super) fn templates() -> Vec<Template> {
-    let manifest: Manifest =
+    let mut manifest: Manifest =
         serde_json::from_str(include_str!("../../assets/bone_lab_v2/manifest.json"))
             .expect("bundled atlas manifest");
+    let comparison: Comparison = serde_json::from_str(include_str!(
+        "../../assets/bone_lab_adaptive/comparison.json"
+    ))
+    .expect("bundled adaptive comparison");
+    for (name, group) in &mut manifest.groups {
+        group
+            .levels
+            .push(comparison.groups[name].levels[ADAPTIVE as usize].clone());
+    }
     Kind::ALL
         .into_iter()
         .flat_map(|kind| {
@@ -276,7 +313,7 @@ mod tests {
     #[test]
     fn embedded_levels_preserve_winding_and_reduce_triangle_count() {
         let ts = templates();
-        for group in ts.chunks_exact(3) {
+        for group in ts.chunks_exact(LEVEL_COUNT) {
             assert_eq!(group[0].lod, 0);
             for t in group {
                 assert_eq!(t.stats.triangles, t.triangles.len());
@@ -308,6 +345,11 @@ mod tests {
                     t.stats.p95_mm
                 );
             }
+            let adaptive = &group[ADAPTIVE as usize];
+            assert!(adaptive.quads.len() > adaptive.stats.triangle_faces);
+            assert!(
+                adaptive.quads.len() + adaptive.stats.triangle_faces < group[0].triangles.len()
+            );
             assert!(
                 group[2].triangles.len() < group[1].triangles.len()
                     && group[1].triangles.len() < group[0].triangles.len()

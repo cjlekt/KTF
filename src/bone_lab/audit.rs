@@ -1,3 +1,4 @@
+use super::library::{ADAPTIVE, LEVEL_COUNT};
 use super::*;
 use std::time::Duration;
 
@@ -27,10 +28,10 @@ impl Audit {
             .into_iter()
             .enumerate()
         {
-            for lod in 0..3 {
+            for lod in 0..LEVEL_COUNT {
                 for (view, grid) in [("solid", false), ("wire", true)] {
                     shots.push_back(Capture {
-                        template: Some(index * 3 + lod),
+                        template: Some(index * LEVEL_COUNT + lod),
                         yaw: 0.23,
                         pitch: 0.07,
                         grid,
@@ -44,7 +45,7 @@ impl Audit {
                 [("overlay", true, false), ("deviation", false, true)]
             {
                 shots.push_back(Capture {
-                    template: Some(index * 3 + 2),
+                    template: Some(index * LEVEL_COUNT + ADAPTIVE as usize),
                     yaw: 0.23,
                     pitch: 0.07,
                     grid: false,
@@ -136,7 +137,7 @@ impl Audit {
                 scene.add(&lab.templates[index])?;
                 scene
             } else {
-                Scene::assembly(&lab.templates)
+                Scene::assembly(&lab.templates, ADAPTIVE)
             };
             lab.selected = Some(1);
             lab.isolated = false;
@@ -151,7 +152,7 @@ impl Audit {
             if let Some(index) = shot.template {
                 // All comparisons use the LOD 0 bounds, also used to center its
                 // descendants. Decimation must not alter viewport framing.
-                let source = &lab.templates[(index / 3) * 3];
+                let source = &lab.templates[(index / LEVEL_COUNT) * LEVEL_COUNT];
                 let lo = source.points.iter().copied().reduce(Vec3::min).unwrap();
                 let hi = source.points.iter().copied().reduce(Vec3::max).unwrap();
                 lab.camera

@@ -141,11 +141,11 @@ impl Scene {
         self.insert(bone)
     }
 
-    pub fn assembly(templates: &[Template]) -> Self {
+    pub fn assembly(templates: &[Template], lod: u8) -> Self {
         let template = |kind| {
             templates
                 .iter()
-                .find(|t| t.kind == kind && t.lod == 1)
+                .find(|t| t.kind == kind && t.lod == lod)
                 .unwrap()
         };
         let mut scene = Self::default();
@@ -276,7 +276,15 @@ mod tests {
     #[test]
     fn assembly_and_atomic_file_roundtrip() {
         let ts = templates();
-        let scene = Scene::assembly(&ts);
+        let scene = Scene::assembly(&ts, 1);
+        let working = Scene::assembly(&ts, super::super::library::ADAPTIVE);
+        working.validate(&ts).unwrap();
+        assert_eq!(working.bones.len(), scene.bones.len());
+        for (reference, adaptive) in scene.bones.iter().zip(&working.bones) {
+            assert_ne!(reference.lod, adaptive.lod);
+            assert_eq!(reference.position, adaptive.position);
+            assert_eq!(reference.mirrored, adaptive.mirrored);
+        }
         assert_eq!(scene.bones.len(), 7);
         assert_eq!(scene.bones.iter().filter(|b| b.mirrored).count(), 3);
         let center = ts

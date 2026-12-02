@@ -10,7 +10,7 @@ use eframe::{
     egui_wgpu,
 };
 use glam::{Vec2, Vec3};
-use library::Template;
+use library::{Template, ADAPTIVE, LEVEL_COUNT};
 
 use crate::{
     camera::{plane_intersection, Camera},
@@ -61,6 +61,9 @@ struct Drag {
 struct Lab {
     templates: Vec<Template>,
     scene: Scene,
+    other_scene: Scene,
+    adaptive_group: bool,
+    other_file: String,
     selected: Option<u64>,
     isolated: bool,
     grid: bool,
@@ -83,10 +86,14 @@ struct Lab {
 impl Lab {
     fn new(renderer: egui_wgpu::RenderState, audit: Option<PathBuf>) -> Self {
         let templates = library::templates();
-        let scene = Scene::assembly(&templates);
+        let scene = Scene::assembly(&templates, ADAPTIVE);
+        let other_scene = Scene::assembly(&templates, 1);
         let mut lab = Self {
             templates,
             scene,
+            other_scene,
+            adaptive_group: true,
+            other_file: "shoulder".into(),
             selected: Some(1),
             isolated: false,
             grid: false,
@@ -101,7 +108,7 @@ impl Lab {
             renderer,
             mesh: drawing::Cache::default(),
             dirty: true,
-            file: "shoulder".into(),
+            file: "shoulder-adaptive".into(),
             status: String::new(),
             audit: audit.map(audit::Audit::new),
         };
@@ -208,9 +215,15 @@ impl Lab {
             .iter()
             .find(|other| other.id == t.id && other.lod == 0)
             .unwrap();
-        ui.horizontal(|ui| {
-            for n in 0..3 {
-                ui.selectable_value(&mut lod, n, format!("LOD {n}"));
+        ui.horizontal_wrapped(|ui| {
+            for n in 0..LEVEL_COUNT as u8 {
+                let name = match n {
+                    0 => "Исходная",
+                    1 => "Предыдущая LOD 1",
+                    2 => "Предыдущая LOD 2",
+                    _ => "Адаптивная",
+                };
+                ui.selectable_value(&mut lod, n, name);
             }
         });
         if current_lod > 0 {
@@ -332,7 +345,25 @@ impl Lab {
             "BodyParts3D 4.0 · CC BY 4.0",
             "https://dbarchive.biosciencedbc.jp/en/bodyparts3d/lic.html",
         );
-        for i in (1..self.templates.len()).step_by(3) {
+        let mut adaptive = self.adaptive_group;
+        ui.horizontal_wrapped(|ui| {
+            ui.selectable_value(&mut adaptive, true, "Рабочая группа");
+            ui.selectable_value(&mut adaptive, false, "Библиотека");
+        });
+        if adaptive != self.adaptive_group {
+            self.adaptive_group = adaptive;
+            std::mem::swap(&mut self.scene, &mut self.other_scene);
+            std::mem::swap(&mut self.file, &mut self.other_file);
+            self.selected = self.scene.bones.first().map(|b| b.id);
+            self.vertex = None;
+            self.drag = None;
+            self.isolated = false;
+            self.dirty = true;
+            self.status.clear();
+            self.frame_scene();
+        }
+        let lod = if self.adaptive_group { ADAPTIVE } else { 1 };
+        for i in (lod as usize..self.templates.len()).step_by(LEVEL_COUNT) {
             if ui
                 .button(self.templates[i].kind.name())
                 .on_hover_text("Добавить шаблон в сцену")
@@ -349,7 +380,7 @@ impl Lab {
         ui.separator();
         ui.heading("Сцена");
         if ui.button("Собрать плечевой пояс").clicked() {
-            self.scene = Scene::assembly(&self.templates);
+            self.scene = Scene::assembly(&self.templates, lod);
             self.choose(Some(1));
             self.vertex = None;
             self.isolated = false;
