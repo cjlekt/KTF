@@ -187,7 +187,7 @@ class Anatomy:
                 and (error["thickness_p90"] is None or error["thickness_p90"] <= .30))
 
 
-def field_quads(mesh, anatomy):
+def field_quads(mesh, anatomy, direction_field=None):
     """Pair triangles with weights from tangent curvature, axis and quad shape."""
     adj = mesh.face_adjacency
     normals = mesh.face_normals
@@ -215,12 +215,16 @@ def field_quads(mesh, anatomy):
     gradient = n1 - n2
     axis = anatomy.axis - (normal @ anatomy.axis)[:, None] * normal
     tangent = np.where((dot < .993)[:, None], gradient, axis)
+    if direction_field is not None:
+        tangent = direction_field(points.mean(axis=1))
+        tangent -= (tangent * normal).sum(axis=1)[:, None] * normal
     tangent /= np.maximum(np.linalg.norm(tangent, axis=1, keepdims=True), 1e-15)
     alignment = np.abs(np.einsum("ijk,ik->ij", dirs, tangent))
     cross = np.abs(np.einsum("ijk,ik->ij", dirs, np.cross(normal, tangent)))
     misalignment = 1 - np.maximum(alignment, cross).mean(axis=1)
     valid = np.flatnonzero((dot > .74) & (convex > .13) & (ratio < 5))
-    cost = skew + .38 * np.log(ratio) + 2.5 * (1 - dot) + .55 * misalignment
+    flow_weight = .55 if direction_field is None else 2.4
+    cost = skew + .38 * np.log(ratio) + 2.5 * (1 - dot) + flow_weight * misalignment
     # Cardinality dominates locally, with stable quality tie-breaking.
     order = valid[np.argsort(cost[valid], kind="stable")]
     mates = {}

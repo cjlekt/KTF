@@ -10,7 +10,7 @@ use eframe::{
     egui_wgpu,
 };
 use glam::{Vec2, Vec3};
-use library::{Guides, Kind, Template, ADAPTIVE, AFR};
+use library::{Guides, Kind, Template, ADAPTIVE, AFR, AFR_V2};
 
 use crate::{
     camera::{plane_intersection, Camera},
@@ -73,6 +73,11 @@ struct Lab {
     afr_axis: bool,
     afr_curve: bool,
     afr_sections: bool,
+    afr_closed_curve: bool,
+    afr_longitudinal: bool,
+    afr_transverse: bool,
+    afr_poles: bool,
+    afr_resistance: bool,
     joints: bool,
     tool: Tool,
     vertex: Option<usize>,
@@ -106,6 +111,11 @@ impl Lab {
             afr_axis: false,
             afr_curve: false,
             afr_sections: false,
+            afr_closed_curve: false,
+            afr_longitudinal: false,
+            afr_transverse: false,
+            afr_poles: false,
+            afr_resistance: false,
             joints: false,
             tool: Tool::Select,
             vertex: None,
@@ -147,7 +157,7 @@ impl Lab {
         if self.selected != id {
             self.vertex = None;
             self.selected = id;
-            self.dirty |= self.isolated || self.overlay;
+            self.dirty |= self.isolated || self.overlay || self.afr_resistance;
         }
     }
 
@@ -238,7 +248,8 @@ impl Lab {
                     1 => "Предыдущая LOD 1",
                     2 => "Предыдущая LOD 2",
                     ADAPTIVE => "Адаптивная",
-                    AFR => "AFR",
+                    AFR => "AFR V1",
+                    AFR_V2 => "AFR V2",
                     _ => unreachable!(),
                 };
                 ui.selectable_value(&mut lod, other.lod, name);
@@ -402,7 +413,7 @@ impl Lab {
             let rib = self
                 .templates
                 .iter()
-                .find(|t| t.kind == Kind::Rib && t.lod == AFR)
+                .find(|t| t.kind == Kind::Rib && t.lod == AFR_V2)
                 .unwrap();
             let result = self.scene.add(rib);
             if result.is_ok() {
@@ -526,11 +537,22 @@ impl Lab {
                 self.frame_scene();
             }
         });
-        if self
-            .selection()
-            .and_then(|i| self.guides(&self.scene.bones[i]))
-            .is_some()
-        {
+        let bone = self.selection().map(|i| &self.scene.bones[i]);
+        if bone.is_some_and(|b| b.lod == AFR_V2) {
+            ui.horizontal_wrapped(|ui| {
+                ui.checkbox(&mut self.afr_axis, "Главная ось AFR");
+                ui.checkbox(&mut self.afr_closed_curve, "Замкнутая направляющая");
+                ui.checkbox(&mut self.afr_longitudinal, "Продольные");
+                ui.checkbox(&mut self.afr_transverse, "Поперечные");
+                ui.checkbox(&mut self.afr_poles, "Полюса");
+                if ui
+                    .checkbox(&mut self.afr_resistance, "Карта сопротивления")
+                    .changed()
+                {
+                    self.dirty = true;
+                }
+            });
+        } else if bone.and_then(|b| self.guides(b)).is_some() {
             ui.horizontal_wrapped(|ui| {
                 ui.checkbox(&mut self.afr_axis, "Главная ось AFR");
                 ui.checkbox(&mut self.afr_curve, "Центральная кривая AFR");
@@ -561,6 +583,7 @@ impl Lab {
                 }),
             self.scene.bones.len(),
             self.deviations,
+            if self.afr_resistance { selected } else { None },
         );
         if self.overlay {
             if let Some(b) = self
@@ -804,7 +827,7 @@ impl Lab {
         {
             let active = self.selected == Some(bone.id);
             let t = self.template(bone);
-            if let Some(guides) = active.then(|| self.guides(bone)).flatten() {
+            if active {
                 let draw = |points: &[[f32; 3]], stroke| {
                     for pair in points.windows(2) {
                         let screen = |point: [f32; 3]| {
@@ -815,16 +838,44 @@ impl Lab {
                         }
                     }
                 };
-                if self.afr_sections {
-                    for section in &guides.sections {
-                        draw(section, Stroke::new(1.0_f32, Color32::LIGHT_BLUE));
+                if let Some(guides) = &t.closed_guides {
+                    if self.afr_axis {
+                        draw(&guides.axis, Stroke::new(1.5_f32, Color32::LIGHT_RED));
                     }
-                }
-                if self.afr_axis {
-                    draw(&guides.axis, Stroke::new(1.5_f32, Color32::LIGHT_RED));
-                }
-                if self.afr_curve {
-                    draw(&guides.curve, Stroke::new(2.0_f32, Color32::YELLOW));
+                    if self.afr_closed_curve {
+                        draw(&guides.main, Stroke::new(2.0_f32, Color32::YELLOW));
+                    }
+                    if self.afr_longitudinal {
+                        for line in &guides.longitudinal {
+                            draw(line, Stroke::new(1.0_f32, Color32::LIGHT_GREEN));
+                        }
+                    }
+                    if self.afr_transverse {
+                        for line in &guides.transverse {
+                            draw(line, Stroke::new(1.0_f32, Color32::LIGHT_BLUE));
+                        }
+                    }
+                    if self.afr_poles {
+                        for pole in guides.poles {
+                            if let Some(at) =
+                                drawing::screen(matrix, rect, bone.transform(pole.into()))
+                            {
+                                painter.circle_filled(at, 4.0, Color32::from_rgb(255, 164, 87));
+                            }
+                        }
+                    }
+                } else if let Some(guides) = self.guides(bone) {
+                    if self.afr_sections {
+                        for section in &guides.sections {
+                            draw(section, Stroke::new(1.0_f32, Color32::LIGHT_BLUE));
+                        }
+                    }
+                    if self.afr_axis {
+                        draw(&guides.axis, Stroke::new(1.5_f32, Color32::LIGHT_RED));
+                    }
+                    if self.afr_curve {
+                        draw(&guides.curve, Stroke::new(2.0_f32, Color32::YELLOW));
+                    }
                 }
             }
             if active && self.axes {
@@ -901,7 +952,21 @@ impl Lab {
                 }
             }
         }
-        if self.deviations {
+        let resistance = self
+            .selection()
+            .filter(|_| self.afr_resistance)
+            .and_then(|i| {
+                let bone = &self.scene.bones[i];
+                (!bone.is_edited())
+                    .then(|| self.template(bone).closed_guides.as_ref())
+                    .flatten()
+            });
+        if let Some(guide) = resistance {
+            ui.small(format!(
+                "Безразмерное сопротивление · серый 0 → красный {:.3} и выше (P95)",
+                guide.resistance_limit
+            ));
+        } else if self.deviations {
             ui.small("Отклонение вершин от LOD 0 · серый 0 мм → красный 2 мм и больше");
         } else {
             ui.small("СКМ — вращение · Shift+СКМ — панорама · Колесо — масштаб камеры");

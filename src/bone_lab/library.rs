@@ -5,6 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 pub(super) const LEVEL_COUNT: usize = 4;
 pub(super) const ADAPTIVE: u8 = 3;
 pub(super) const AFR: u8 = 4;
+pub(super) const AFR_V2: u8 = 5;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Kind {
@@ -95,6 +96,24 @@ pub(super) struct Guides {
 }
 
 #[derive(Deserialize)]
+pub(super) struct ClosedGuides {
+    pub axis: [[f32; 3]; 2],
+    pub main: Vec<[f32; 3]>,
+    pub longitudinal: Vec<Vec<[f32; 3]>>,
+    pub transverse: Vec<Vec<[f32; 3]>>,
+    pub poles: [[f32; 3]; 2],
+    pub resistance: Vec<f32>,
+    pub resistance_limit: f32,
+}
+
+#[derive(Deserialize)]
+struct ExperimentV2 {
+    offset: [f32; 3],
+    levels: Vec<Stats>,
+    guides: ClosedGuides,
+}
+
+#[derive(Deserialize)]
 struct Experiment {
     offset: [f32; 3],
     levels: Vec<Stats>,
@@ -115,6 +134,7 @@ pub(super) struct Template {
     pub landmarks: Vec<Landmark>,
     pub stats: Stats,
     pub guides: Option<Guides>,
+    pub closed_guides: Option<ClosedGuides>,
 }
 
 macro_rules! file {
@@ -252,6 +272,7 @@ fn decode(bytes: &[u8], kind: Kind, lod: u8, record: &Group) -> Template {
         landmarks,
         stats,
         guides: None,
+        closed_guides: None,
     }
 }
 
@@ -311,6 +332,34 @@ pub(super) fn templates() -> Vec<Template> {
         templates.push(decode(bytes, Kind::Rib, lod as u8, &atlas));
     }
     templates.last_mut().unwrap().guides = Some(rib.guides);
+    let mut closed: BTreeMap<String, ExperimentV2> =
+        serde_json::from_str(include_str!("../../assets/bone_lab_afr_v2/experiment.json"))
+            .expect("bundled AFR V2 experiment");
+    for (kind, bytes) in [
+        (
+            Kind::Humerus,
+            include_bytes!("../../assets/bone_lab_afr_v2/humerus-5.kafmesh").as_slice(),
+        ),
+        (
+            Kind::Rib,
+            include_bytes!("../../assets/bone_lab_afr_v2/rib-5.kafmesh").as_slice(),
+        ),
+    ] {
+        let experiment = closed.remove(kind.id()).unwrap();
+        let atlas = Group {
+            offset: experiment.offset,
+            landmarks: if kind == Kind::Humerus {
+                humerus_ref.landmarks.clone()
+            } else {
+                Vec::new()
+            },
+            levels: experiment.levels,
+        };
+        let mut mesh = decode(bytes, kind, AFR_V2, &atlas);
+        assert_eq!(experiment.guides.resistance.len(), mesh.points.len());
+        mesh.closed_guides = Some(experiment.guides);
+        templates.push(mesh);
+    }
     templates
 }
 
@@ -386,7 +435,7 @@ mod tests {
                 .filter(|t| t.kind == pilot.kind)
                 .map(|t| t.lod)
                 .collect();
-            assert_eq!(levels, [0, 1, 2, ADAPTIVE, AFR]);
+            assert_eq!(levels, [0, 1, 2, ADAPTIVE, AFR, AFR_V2]);
             let guides = pilot.guides.as_ref().unwrap();
             assert!(guides.curve.len() > 2);
             assert!(guides.sections.len() > 2);
@@ -408,6 +457,44 @@ mod tests {
                 .values()
                 .all(|&(balance, count)| count == 2 && balance == 0));
         }
+    }
+
+    #[test]
+    fn closed_flow_templates_have_measured_overlay_data() {
+        let ts = templates();
+        let mut count = 0;
+        for mesh in ts.iter().filter(|t| t.lod == AFR_V2) {
+            count += 1;
+            let guide = mesh.closed_guides.as_ref().unwrap();
+            assert!(guide.main.len() > 25 && guide.main.first() == guide.main.last());
+            assert!(guide.main.contains(&guide.poles[0]) && guide.main.contains(&guide.poles[1]));
+            for pole in guide.poles {
+                assert!(mesh
+                    .points
+                    .iter()
+                    .any(|p| p.distance(Vec3::from(pole)) < 1e-6));
+            }
+            assert!(guide.longitudinal.iter().all(|p| {
+                p.first() == Some(&guide.poles[0]) && p.last() == Some(&guide.poles[1])
+            }));
+            assert!(guide.transverse.iter().all(|p| p.first() == p.last()));
+            assert!(guide.resistance_limit.is_finite() && guide.resistance_limit > 0.);
+            assert!(guide.resistance.iter().all(|e| e.is_finite() && *e >= 0.));
+            let mut winding = BTreeMap::<[usize; 2], (i32, u32)>::new();
+            for &[a, b, c] in &mesh.triangles {
+                let [p, q, r] = [a, b, c].map(|i| mesh.points[i]);
+                assert!((q - p).cross(r - p).length_squared() > 4e-28);
+                for (u, v) in [(a, b), (b, c), (c, a)] {
+                    let edge = winding.entry([u.min(v), u.max(v)]).or_default();
+                    edge.0 += if u < v { 1 } else { -1 };
+                    edge.1 += 1;
+                }
+            }
+            assert!(winding
+                .values()
+                .all(|&(balance, count)| count == 2 && balance == 0));
+        }
+        assert_eq!(count, 2);
     }
 
     #[test]

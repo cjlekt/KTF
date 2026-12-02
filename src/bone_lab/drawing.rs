@@ -27,7 +27,15 @@ struct Part {
     vertices: Vec<Vertex>,
     local_normals: Vec<Vec3>,
     visible: bool,
-    deviation_view: bool,
+    coloring: Coloring,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+enum Coloring {
+    #[default]
+    Plain,
+    Deviation,
+    Resistance,
 }
 
 #[derive(Default)]
@@ -52,6 +60,7 @@ impl Cache {
         meshes: impl Iterator<Item = (usize, &'a Bone, &'a Template)>,
         count: usize,
         deviation_view: bool,
+        resistance_view: Option<u64>,
     ) {
         self.vertices.clear();
         self.parts.resize_with(count, Part::default);
@@ -61,8 +70,18 @@ impl Cache {
         for (i, bone, t) in meshes {
             let part = &mut self.parts[i];
             part.visible = true;
-            if part.state.as_ref() != Some(bone) || part.deviation_view != deviation_view {
-                part.update(bone, t, deviation_view);
+            let coloring = if resistance_view == Some(bone.id)
+                && t.closed_guides.is_some()
+                && !bone.is_edited()
+            {
+                Coloring::Resistance
+            } else if deviation_view {
+                Coloring::Deviation
+            } else {
+                Coloring::Plain
+            };
+            if part.state.as_ref() != Some(bone) || part.coloring != coloring {
+                part.update(bone, t, coloring);
             }
             self.vertices.extend_from_slice(&part.vertices);
         }
@@ -72,7 +91,7 @@ impl Cache {
         reference.lod = 0;
         reference.edited.clear();
         let mut part = Part::default();
-        part.update(&reference, source, false);
+        part.update(&reference, source, Coloring::Plain);
         for vertex in &mut part.vertices {
             vertex.edge_and_mask[0] = -1.0;
         }
@@ -81,7 +100,7 @@ impl Cache {
 }
 
 impl Part {
-    fn update(&mut self, bone: &Bone, t: &Template, deviation_view: bool) {
+    fn update(&mut self, bone: &Bone, t: &Template, coloring: Coloring) {
         // KTF-DESIGN: immutable topology resides in Template. Object transforms
         // reuse local normals, with the inverse-transpose of the object scale.
         if self.state.as_ref().is_none_or(|old| {
@@ -119,17 +138,22 @@ impl Part {
                 let mut v = Vertex::zeroed();
                 v.position = self.points[id].to_array();
                 v.normal = normal.into();
-                v.edge_and_mask[1] = if deviation_view && !bone.is_edited() {
-                    0.5 + 0.5 * (t.deviation[id] / 0.002).clamp(0.0, 1.0)
-                } else {
-                    0.5
+                v.edge_and_mask[1] = match coloring {
+                    Coloring::Resistance => {
+                        let guide = t.closed_guides.as_ref().unwrap();
+                        0.5 + 0.5 * (guide.resistance[id] / guide.resistance_limit).clamp(0., 1.)
+                    }
+                    Coloring::Deviation if !bone.is_edited() => {
+                        0.5 + 0.5 * (t.deviation[id] / 0.002).clamp(0., 1.)
+                    }
+                    _ => 0.5,
                 };
                 v.dsn.rest_position = wire;
                 v.optics[corner] = 1.0;
                 self.vertices.push(v);
             }
         }
-        self.deviation_view = deviation_view;
+        self.coloring = coloring;
         self.state = Some(bone.clone());
     }
 }
@@ -138,6 +162,26 @@ impl Part {
 mod tests {
     use super::*;
     use crate::bone_lab::{library, scene::Scene};
+
+    #[test]
+    fn resistance_coloring_uses_the_bundled_energy_samples() {
+        let templates = library::templates();
+        let mesh = templates.iter().find(|t| t.lod == library::AFR_V2).unwrap();
+        let guide = mesh.closed_guides.as_ref().unwrap();
+        let mut scene = Scene::default();
+        let id = scene.add(mesh).unwrap();
+        let bone = &scene.bones[0];
+        let mut cache = Cache::default();
+        cache.update(std::iter::once((0, bone, mesh)), 1, false, Some(id));
+        for (&idx, v) in mesh.triangles.iter().flatten().zip(&cache.vertices) {
+            let intensity =
+                0.5 + 0.5 * (guide.resistance[idx] / guide.resistance_limit).clamp(0., 1.);
+            assert_eq!(v.edge_and_mask[1], intensity);
+        }
+        cache.update(std::iter::once((0, bone, mesh)), 1, false, None);
+        assert!(cache.vertices.iter().all(|v| v.edge_and_mask[1] == 0.5));
+    }
+
     #[test]
     fn reflected_draw_normals_match_winding_after_nonuniform_scale() {
         let ts = library::templates();
@@ -151,6 +195,7 @@ mod tests {
             scene.bones.iter().enumerate().map(|(i, b)| (i, b, &ts[0])),
             2,
             false,
+            None,
         );
         for tri in cache.vertices.chunks_exact(3) {
             let [a, b, c] = [0, 1, 2].map(|i| Vec3::from(tri[i].position));
