@@ -34,7 +34,10 @@ impl Kind {
 
     fn ports(self) -> [bool; 2] {
         [
-            matches!(self, Self::Connection | Self::Response),
+            matches!(
+                self,
+                Self::Condition | Self::Pose | Self::Connection | Self::Response
+            ),
             self != Self::Response,
         ]
     }
@@ -47,6 +50,7 @@ pub(super) enum Action {
 pub(super) struct Canvas {
     pub focused: Option<NodeId>,
     output: Option<NodeId>,
+    dragging_wire: bool,
     pan: Vec2,
     zoom: f32,
     drag_node: Option<NodeId>,
@@ -58,6 +62,7 @@ impl Default for Canvas {
         Self {
             focused: None,
             output: None,
+            dragging_wire: false,
             pan: Vec2::ZERO,
             zoom: 0.84,
             drag_node: None,
@@ -95,6 +100,7 @@ impl Canvas {
         }
         if self.output.is_some_and(|id| !visible.contains(&id)) {
             self.output = None;
+            self.dragging_wire = false;
         }
         let pointer = ui.input(|i| i.pointer.hover_pos());
         if let Some(pointer) = pointer.filter(|p| rect.contains(*p)) {
@@ -114,6 +120,8 @@ impl Canvas {
         if background.clicked() {
             self.focused = None;
             self.output = None;
+            self.dragging_wire = false;
+            self.message.clear();
         }
         let painter = ui.painter().with_clip_rect(rect);
         painter.rect_filled(rect, 5., Color32::from_rgb(25, 27, 32));
@@ -157,6 +165,12 @@ impl Canvas {
         let ports = |card: Rect| {
             [card.left_top(), card.right_top()].map(|p| p + egui::vec2(0., 22. * self.zoom))
         };
+        let port_rect = |point| {
+            Rect::from_center_size(point, Vec2::splat((17. * self.zoom).clamp(10., 15.)))
+                .intersect(rect)
+        };
+        let wire_released = self.dragging_wire
+            && ui.input(|input| input.pointer.button_released(egui::PointerButton::Primary));
         let line = |a: Pos2, b: Pos2, color: Color32| {
             let dx = ((b.x - a.x).abs() * 0.52).max(28.);
             painter.add(egui::epaint::CubicBezierShape::from_points_stroke(
@@ -358,26 +372,43 @@ impl Canvas {
                     continue;
                 }
                 let hit = ui.interact(
-                    Rect::from_center_size(point, Vec2::splat(15.)).intersect(rect),
+                    port_rect(point),
                     ui.id().with(("port", id, i)),
-                    Sense::click(),
-                );
-                let lit = hit.hovered() || (i == 1 && self.output == Some(id));
-                painter.circle_filled(point, if lit { 5.6 } else { 4.3 }, accent);
-                if hit.clicked() {
                     if i == 1 {
-                        self.output = Some(id);
-                        self.message = "Выберите вход другой ноды".into();
-                    } else if let Some(from) = self.output.take() {
-                        connect = Some(Link { from, to: id });
-                    }
+                        Sense::click_and_drag()
+                    } else {
+                        Sense::click()
+                    },
+                );
+                let under_pointer =
+                    pointer.is_some_and(|pointer| port_rect(point).contains(pointer));
+                let lit = hit.hovered()
+                    || (i == 1 && self.output == Some(id))
+                    || (i == 0 && self.dragging_wire && under_pointer);
+                painter.circle_filled(point, if lit { 5.6 } else { 4.3 }, accent);
+                if i == 1 && (hit.clicked() || hit.drag_started_by(egui::PointerButton::Primary)) {
+                    self.output = Some(id);
+                    self.dragging_wire = hit.drag_started_by(egui::PointerButton::Primary);
+                    self.message = "Выберите вход другой ноды".into();
+                } else if i == 0 && (hit.clicked() || (wire_released && under_pointer)) {
+                    connect = self.output.map(|from| Link { from, to: id });
                 }
                 hit.on_hover_text(if i == 1 {
-                    "Выход · выберите затем вход"
+                    "Выход. Перетащите провод или нажмите, затем выберите вход."
                 } else {
-                    "Вход"
+                    match kind {
+                        Kind::Condition => "Вход условия: кость-источник",
+                        Kind::Pose => "Вход положений: одно или несколько условий",
+                        Kind::Response => "Вход реакции: условия, положения или соединение",
+                        _ => "Вход соединения: кости, условия, положения или кривая",
+                    }
                 });
             }
+        }
+        if wire_released || connect.is_some() {
+            self.output = None;
+            self.dragging_wire = false;
+            self.message.clear();
         }
         if let Some(link) = connect {
             match graph.connect(link.from, link.to) {
@@ -477,6 +508,7 @@ pub(super) fn settings(
     ui: &mut egui::Ui,
     data: &mut Data,
     labels: &BTreeMap<BoneId, String>,
+    wired_source: Option<BoneId>,
 ) -> bool {
     let mut changed = false;
     match data {
@@ -490,7 +522,12 @@ pub(super) fn settings(
             activation,
         } => {
             ui.label("Кость-источник");
-            changed |= bone_picker(ui, "source", source, labels);
+            if let Some(bone) = wired_source {
+                ui.strong(&labels[&bone])
+                    .on_hover_text("Источник задан входной связью");
+            } else {
+                changed |= bone_picker(ui, "source", source, labels);
+            }
             changed |= motion_controls(ui, motion, axis, positive, false);
             let label = |activation| match activation {
                 Activation::InRange => "В диапазоне",
@@ -580,3 +617,64 @@ pub(super) fn settings(
 }
 
 pub(super) const UNITS: [Unit; 3] = [Unit::Percent, Unit::Degrees, Unit::Millimeters];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn anatomy_canvas_drags_a_wire_from_bone_to_condition() {
+        let context = egui::Context::default();
+        let mut canvas = Canvas::default();
+        let mut graph = Graph::default();
+        let bone = graph.bone(3, [0., 0.]);
+        let condition = graph.add(
+            Data::Condition {
+                source: 3,
+                motion: Motion::Rotation,
+                axis: 0,
+                positive: true,
+                start: 85.,
+                end: 95.,
+                activation: Activation::InRange,
+            },
+            &[3],
+            [220., 0.],
+        );
+        let visible = graph.visible(&[3]);
+        let labels = BTreeMap::from([(3, "Кость".into())]);
+        let mut frame = |events| {
+            let _ = context.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(700., 500.))),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default()
+                        .frame(egui::Frame::NONE)
+                        .show(ctx, |ui| {
+                            canvas.show(ui, &mut graph, &visible, &labels, None);
+                        });
+                },
+            );
+        };
+        let from = Pos2::new(165., 36.5);
+        let to = Pos2::new(203., 36.5);
+        let click = |pos, pressed| egui::Event::PointerButton {
+            pos,
+            pressed,
+            button: egui::PointerButton::Primary,
+            modifiers: egui::Modifiers::NONE,
+        };
+        frame(vec![]);
+        frame(vec![egui::Event::PointerMoved(from)]);
+        frame(vec![click(from, true)]);
+        frame(vec![egui::Event::PointerMoved(to)]);
+        frame(vec![click(to, false)]);
+        assert!(graph.links.contains(&Link {
+            from: bone,
+            to: condition
+        }));
+    }
+}

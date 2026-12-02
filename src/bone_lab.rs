@@ -838,6 +838,7 @@ impl Lab {
                     mask: false,
                     joint_weights: false,
                     clay: false,
+                    topology: Default::default(),
                     relief: false,
                     normal_map: false,
                     animated_folds: false,

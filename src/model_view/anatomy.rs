@@ -12,6 +12,8 @@ use super::{
     skeleton_display::{self, Overlay},
     Model, TouchTool, Viewer,
 };
+#[path = "anatomy_scene.rs"]
+mod scene;
 
 type Bind = BTreeMap<BoneId, ([Vec3; 2], Joints)>;
 
@@ -62,6 +64,8 @@ pub(super) struct Editor {
     original: bool,
     pub(super) clay: bool,
     pub(super) floor_y: f32,
+    pub(super) topology: crate::render::TopologyDisplay,
+    pub(super) topology_changed: bool,
     scene_tool: SceneTool,
     drag: Option<(BoneId, usize, egui::Vec2)>,
     pose_pending: bool,
@@ -111,6 +115,8 @@ impl Editor {
             original: false,
             clay: true,
             floor_y: 0.,
+            topology: Default::default(),
+            topology_changed: false,
             scene_tool: SceneTool::Select,
             drag: None,
             pose_pending: false,
@@ -288,9 +294,10 @@ impl Editor {
                 midpoint: 0.5,
             },
         };
-        let x = match kind {
-            Kind::Connection => 197.,
-            Kind::Response => 394.,
+        let x = match (self.expanded, kind) {
+            (true, Kind::Pose | Kind::Connection) => 394.,
+            (true, Kind::Response) => 591.,
+            (_, Kind::Condition | Kind::Connection | Kind::Response) => 197.,
             _ => 0.,
         };
         let id = current.add(data, &selected, placement(x, current));
@@ -692,37 +699,10 @@ impl Editor {
         ui: &mut egui::Ui,
         model: Option<&mut Model>,
         display: &mut skeleton_display::Settings,
-        tools: &mut TouchTool,
         weights: &mut bool,
     ) -> bool {
         let mut changed = false;
         ui.horizontal_wrapped(|ui| {
-            for (tool, title, help) in [
-                (
-                    SceneTool::Select,
-                    "Выбор",
-                    "ЛКМ · выбрать, Shift · добавить, ПКМ · обзор",
-                ),
-                (
-                    SceneTool::Translate,
-                    "Переместить",
-                    "Потяните вдоль оси выделенной кости",
-                ),
-                (
-                    SceneTool::Rotate,
-                    "Повернуть",
-                    "Потяните вдоль оси выделенной кости",
-                ),
-            ] {
-                if ui
-                    .selectable_value(&mut self.scene_tool, tool, title)
-                    .on_hover_text(help)
-                    .clicked()
-                {
-                    *tools = TouchTool::Camera;
-                }
-            }
-            ui.separator();
             ui.toggle_value(&mut display.in_front, "X-Ray")
                 .on_hover_text("Показывать кости сквозь тело");
             ui.toggle_value(&mut display.axes, "XYZ")
@@ -1107,7 +1087,6 @@ impl Viewer {
                 ui,
                 self.model.as_mut(),
                 &mut self.skeleton,
-                &mut self.tool,
                 &mut self.show_joint_weights,
             );
         });
@@ -1232,16 +1211,47 @@ impl Viewer {
                             let visible = editor.doc.current().graph.visible(&editor.doc.selected);
                             let focus = editor.graph.focused.filter(|id| visible.contains(id));
                             if let Some(id) = focus {
-                                let kind = editor.doc.current().graph.nodes[&id].data.kind();
+                                let graph = &editor.doc.current().graph;
+                                let kind = graph.nodes[&id].data.kind();
+                                let wired_source = graph.condition_bone(id);
+                                let incoming_conditions = graph.incoming_conditions(id);
                                 ui.strong(kind.label());
                                 if matches!(
                                     kind,
-                                    Kind::Condition
+                                    Kind::Pose
+                                        | Kind::Condition
                                         | Kind::Response
                                         | Kind::Connection
                                         | Kind::Curve
                                 ) {
-                                    ui.weak("Вычисление не подключено");
+                                    ui.weak("Автоматическое выполнение графа не подключено");
+                                }
+                                if incoming_conditions > 1 {
+                                    let mode = &mut editor
+                                        .doc
+                                        .current_mut()
+                                        .graph
+                                        .nodes
+                                        .get_mut(&id)
+                                        .unwrap()
+                                        .condition_mode;
+                                    editor.dirty |= ui
+                                        .horizontal_wrapped(|ui| {
+                                            ui.label("Активация");
+                                            ui.selectable_value(
+                                                mode,
+                                                ConditionMode::All,
+                                                "Все условия",
+                                            )
+                                            .changed()
+                                                | ui.selectable_value(
+                                                    mode,
+                                                    ConditionMode::Any,
+                                                    "Любое условие",
+                                                )
+                                                .changed()
+                                        })
+                                        .inner;
                                 }
                                 ui.push_id(id, |ui| match kind {
                                     Kind::Pose => {
@@ -1269,8 +1279,12 @@ impl Viewer {
                                             .get_mut(&id)
                                             .unwrap()
                                             .data;
-                                        editor.dirty |=
-                                            graph_ui::settings(ui, data, &editor.labels);
+                                        editor.dirty |= graph_ui::settings(
+                                            ui,
+                                            data,
+                                            &editor.labels,
+                                            wired_source,
+                                        );
                                     }
                                 });
                             } else if let Some(mut id) = editor
@@ -1335,7 +1349,7 @@ impl Viewer {
                 }
                 ui.separator();
                 let hint = if editor.graph.message.is_empty() {
-                    "Выход → вход · колесо меняет масштаб"
+                    "Соедините выход с входом · колесо меняет масштаб"
                 } else {
                     &editor.graph.message
                 };
@@ -1447,35 +1461,8 @@ impl Viewer {
                     .copied()
                     .zip(pointer)
                     .and_then(|(id, pointer)| {
-                        let axes = if editor.scene_tool == SceneTool::Translate {
-                            model.rig.anatomy_parent_axes(id)
-                        } else {
-                            model.rig.joint_axes(id)
-                        };
-                        let matrix = self.camera.view_projection(rect.aspect_ratio());
-                        let origin = skeleton_display::screen(matrix, rect, axes[0])?;
-                        axes[1..]
-                            .iter()
-                            .enumerate()
-                            .filter_map(|(axis, &direction)| {
-                                let end = skeleton_display::screen(
-                                    matrix,
-                                    rect,
-                                    axes[0] + direction * 0.24,
-                                )?;
-                                let delta = end - origin;
-                                let factor = ((pointer - origin).dot(delta)
-                                    / delta.length_sq().max(1.))
-                                .clamp(0.0, 1.0);
-                                let dist = pointer.distance(origin + delta * factor);
-                                (dist < 12. && delta.length() > 8.).then_some((
-                                    axis,
-                                    delta.normalized(),
-                                    dist,
-                                ))
-                            })
-                            .min_by(|a, b| a.2.total_cmp(&b.2))
-                            .map(|(axis, direction, _)| (id, axis, direction))
+                        scene::pick_gizmo(editor, model, &self.camera, rect, id, pointer)
+                            .map(|(axis, direction)| (id, axis, direction))
                     });
         }
         let mut changed = false;
@@ -1576,15 +1563,8 @@ pub(super) fn overlay(
             if display.names || selected {
                 view.label(a + Vec3::Y * 0.052, &editor.labels[&id], color);
             }
-            if active == Some(id) && (display.axes || editor.scene_tool != SceneTool::Select) {
-                view.axes(
-                    if editor.scene_tool == SceneTool::Translate {
-                        model.rig.anatomy_parent_axes(id)
-                    } else {
-                        model.rig.joint_axes(id)
-                    },
-                    0.24,
-                );
+            if active == Some(id) && display.axes && editor.scene_tool == SceneTool::Select {
+                view.axes(model.rig.joint_axes(id), 0.24);
             }
         }
     }
@@ -1611,6 +1591,21 @@ pub(super) fn overlay(
         return true;
     }
     false
+}
+
+pub(super) fn scene_hud(
+    ui: &mut egui::Ui,
+    rect: Rect,
+    camera: &crate::camera::Camera,
+    editor: &mut Editor,
+    model: &Model,
+    tool: &mut TouchTool,
+) {
+    scene::hud(ui, rect, camera, editor, model, tool);
+}
+
+pub(super) fn scene_excludes_pointer(rect: Rect, pointer: egui::Pos2) -> bool {
+    scene::over_dock(rect, pointer)
 }
 
 pub(super) fn backdrop(ui: &egui::Ui, rect: Rect, camera: &crate::camera::Camera, y: f32) {

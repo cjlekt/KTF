@@ -57,13 +57,8 @@ impl PolygonLayout {
         for (face, &(id, _)) in vertices.chunks_exact(4).zip(&self.triangles) {
             area[id] += Self::area([0, 1, 2].map(|i| Vec3::from_array(face[i].position)));
         }
-        let barycentric = [
-            [1.0, 0.0, 0.0],
-            [0.0, 1.0, 0.0],
-            [0.0, 0.0, 1.0],
-            [1.0 / 3.0; 3],
-        ];
         let mut shaded = vertices.to_vec();
+        let barycentric = [[1., 0., 0.], [0., 1., 0.], [0., 0., 1.], [1. / 3.; 3]];
         for (face, &(id, edges)) in shaded.chunks_exact_mut(4).zip(&self.triangles) {
             let rest = self.rest_areas[id];
             let strain = if rest > 1e-10 {
@@ -78,5 +73,13 @@ impl PolygonLayout {
             }
         }
         shaded
+    }
+
+    fn mark_topology(&self, vertices: &mut [Vertex]) {
+        for (face, &(_, edges)) in vertices.chunks_exact_mut(4).zip(&self.triangles) {
+            for vertex in face {
+                vertex.edge_and_mask[0] = edges[0] + 2. * edges[1] + 4. * edges[2];
+            }
+        }
     }
 }

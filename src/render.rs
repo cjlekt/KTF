@@ -466,6 +466,14 @@ impl Default for SkinLighting {
     }
 }
 
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub enum TopologyDisplay {
+    #[default]
+    Surface,
+    Edges,
+    Wire,
+}
+
 #[derive(Clone, Copy)]
 pub struct Display {
     pub grid: bool,
@@ -474,6 +482,7 @@ pub struct Display {
     pub mask: bool,
     pub joint_weights: bool,
     pub clay: bool,
+    pub topology: TopologyDisplay,
     pub relief: bool,
     pub normal_map: bool,
     pub animated_folds: bool,
@@ -595,7 +604,7 @@ impl egui_wgpu::CallbackTrait for DrawSurface {
             ],
             backlight: lamp.extend(self.display.lighting.intensity).to_array(),
             display_style: [self.display.opacity, u8::from(self.display.joint_weights) as f32,
-                u8::from(self.display.clay) as f32, 0.0],
+                u8::from(self.display.clay) as f32, self.display.topology as u8 as f32],
         };
         queue.write_buffer(&gpu.uniforms, 0, bytemuck::bytes_of(&uniforms));
         Vec::new()

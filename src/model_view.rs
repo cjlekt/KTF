@@ -1851,6 +1851,11 @@ impl eframe::App for Viewer {
             if self.anatomy.is_some() {
                 changed |= self.anatomy_viewport_gesture(ui, rect, &response);
             }
+            let topology = self.anatomy.as_mut().map_or_else(render::TopologyDisplay::default, |editor| {
+                refresh_colors |= std::mem::take(&mut editor.topology_changed);
+                editor.topology
+            });
+            let show_topology = topology != render::TopologyDisplay::Surface;
             let anatomy_drag = self.anatomy_is_dragging();
             let Some(model) = &mut self.model else {
                 ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER,
@@ -2083,7 +2088,7 @@ impl eframe::App for Viewer {
             let weights = self.show_joint_weights.then_some(model.joint).flatten();
             let weights_changed = weights != self.weight_overlay_joint;
             self.weight_overlay_joint = weights;
-            let diagnostic = if let Some(joint) =
+            let mut diagnostic = if let Some(joint) =
                 weights.filter(|_| changed || refresh_colors || weights_changed)
             {
                 let values = model.rig.joint_weights(joint);
@@ -2108,9 +2113,14 @@ impl eframe::App for Viewer {
                     None
                 }
             };
+            if show_topology && (changed || refresh_colors || weights_changed || layout_missing) {
+                let layout = self.polygon_layout.get_or_insert_with(|| {
+                    PolygonLayout::new(&model.surface, &model.rig.appearance.author_faces)
+                });
+                layout.mark_topology(diagnostic.get_or_insert_with(|| model.mesh.vertices.clone()));
+            }
             let upload = diagnostic.as_deref().or_else(|| {
-                (changed || refresh_colors || weights_changed)
-                    .then_some(model.mesh.vertices.as_slice())
+                (changed || refresh_colors || weights_changed).then_some(model.mesh.vertices.as_slice())
             });
             self.skeleton_depth_dirty |= upload.is_some();
             if let Some(vertices) = upload {
@@ -2128,6 +2138,7 @@ impl eframe::App for Viewer {
                     mask: self.show_chest_mask || weights.is_some(),
                     joint_weights: weights.is_some(),
                     clay: self.anatomy.as_ref().is_some_and(|editor| editor.clay),
+                    topology,
                     relief: false,
                     normal_map: model.rig.appearance.reference_normal,
                     animated_folds: model.skin.is_some(),
@@ -2157,9 +2168,13 @@ impl eframe::App for Viewer {
             };
             let overlay = skeleton_display::Overlay::new(ui, rect, &self.camera, depth);
             if let Some(editor) = &mut self.anatomy {
-                if anatomy::overlay(editor, model, &overlay, &response, display, &self.geometric_bones, tool == TouchTool::Camera) {
+                let over_dock = response.interact_pointer_pos().is_some_and(|pointer|
+                    anatomy::scene_excludes_pointer(rect, pointer));
+                if anatomy::overlay(editor, model, &overlay, &response, display, &self.geometric_bones,
+                    tool == TouchTool::Camera && !over_dock) {
                     ctx.request_repaint();
                 }
+                anatomy::scene_hud(ui, rect, &self.camera, editor, model, &mut self.tool);
             } else if display.ordinary {
                 for (id, [a, b]) in model.rig.joint_ids.iter().copied().zip(model.rig.bones()) {
                     let active = self.skeleton_part.is_none() && model.joint == Some(id);

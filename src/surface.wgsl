@@ -38,10 +38,12 @@ struct VertexOut {
     @location(8) metric_a: vec4<f32>,
     @location(9) metric_b: vec4<f32>,
     @location(10) optics: vec3<f32>,
+    @location(11) topology_barycentric: vec3<f32>,
 }
 
 @vertex
 fn vs_main(
+    @builtin(vertex_index) vertex_index: u32,
     @location(0) position: vec3<f32>,
     @location(1) normal: vec3<f32>,
     @location(2) uv: vec2<f32>,
@@ -54,7 +56,12 @@ fn vs_main(
     @location(9) metric_b: vec4<f32>,
     @location(10) optics: vec3<f32>,
 ) -> VertexOut {
-    return VertexOut(camera.view_projection * vec4(position, 1.0), position, normal, uv, edge_and_mask, rest, strain_a, strain_b, rotation, metric_a, metric_b, optics);
+    // Imported BodyMesh emits three corner vertices and a centroid for each triangle.
+    let corner = vertex_index % 4u;
+    let barycentric = select(vec3(select(0.0, 1.0, corner == 0u),
+        select(0.0, 1.0, corner == 1u), select(0.0, 1.0, corner == 2u)),
+        vec3(1.0 / 3.0), corner == 3u);
+    return VertexOut(camera.view_projection * vec4(position, 1.0), position, normal, uv, edge_and_mask, rest, strain_a, strain_b, rotation, metric_a, metric_b, optics, barycentric);
 }
 
 // Fixed material-space axes. The projected directions cover the tangent plane.
@@ -498,12 +505,26 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
     let pixel = max(fwidth(tile), vec2(0.00001));
     let lines = 1.0 - smoothstep(vec2(0.15), vec2(1.15), distance_to_edge / pixel);
     let edge_px = in.edge_and_mask.x / max(fwidth(in.edge_and_mask.x), 0.00001);
-    let bary_px = in.optics / max(fwidth(in.optics), vec3(0.00001));
-    let polygon_edges = in.rest * (vec3(1.0) - smoothstep(vec3(0.12), vec3(1.35), bary_px));
+    let barycentric = select(in.optics, in.topology_barycentric, camera.display_style.w > 0.5);
+    let bary_px = barycentric / max(fwidth(barycentric), vec3(0.00001));
+    var edges = in.rest;
+    if camera.display_style.w > 0.5 {
+        let bits = u32(round(in.edge_and_mask.x));
+        edges = vec3<f32>(f32(bits & 1u), f32((bits >> 1u) & 1u), f32((bits >> 2u) & 1u));
+    }
+    let polygon_edges = edges * (vec3(1.0) - smoothstep(vec3(0.12), vec3(1.35), bary_px));
     let polygon_lines = max(polygon_edges.x, max(polygon_edges.y, polygon_edges.z));
+    if camera.display_style.w > 1.5 && polygon_lines < 0.26 {
+        discard;
+    }
     let model_lines = select(1.0 - smoothstep(0.08, 0.8, edge_px), polygon_lines, camera.details.z > 1.5);
     let grid = select(max(lines.x, lines.y), model_lines, body);
     var linear = mix(color, vec3(0.035, 0.02, 0.019), grid * camera.eye_and_grid.w * 0.79);
+    if camera.display_style.w > 1.5 {
+        linear = vec3(0.19, 0.34, 0.49) * (0.65 + polygon_lines * 0.35);
+    } else if camera.display_style.w > 0.5 {
+        linear = mix(linear, vec3(0.032, 0.046, 0.065), polygon_lines * 0.85);
+    }
     // Bone Lab reserves negative edge markers for explicit diagnostics and reference wire.
     if in.edge_and_mask.x < -1.5 {
         let diagnostic = vec3(in.uv, in.edge_and_mask.y);

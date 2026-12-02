@@ -119,6 +119,13 @@ pub(super) enum Kind {
     Curve,
 }
 
+#[derive(Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+pub(super) enum ConditionMode {
+    #[default]
+    All,
+    Any,
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 pub(super) enum Data {
     Bone {
@@ -172,6 +179,8 @@ pub(super) struct Node {
     pub scope: Vec<BoneId>,
     pub xy: [f32; 2],
     pub collapsed: bool,
+    #[serde(default)]
+    pub condition_mode: ConditionMode,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -198,6 +207,7 @@ impl Graph {
                 scope: scope.to_vec(),
                 xy,
                 collapsed: false,
+                condition_mode: ConditionMode::All,
             },
         );
         id
@@ -217,7 +227,7 @@ impl Graph {
     pub fn connect(&mut self, from: NodeId, to: NodeId) -> Result<(), &'static str> {
         let link = Link { from, to };
         if !self.valid_link(link) {
-            return Err("Кость, Положения, Условие и Кривая подключаются к Соединению. Соединение подключается к Реакции.");
+            return Err("Эти порты несовместимы или вход уже занят.");
         }
         self.links.insert(link);
         Ok(())
@@ -226,6 +236,9 @@ impl Graph {
     fn valid_link(&self, link: Link) -> bool {
         let kind = |id| self.nodes.get(&id).map(|node| node.data.kind());
         match (kind(link.from), kind(link.to)) {
+            (Some(Kind::Bone), Some(Kind::Condition)) => self.single_input(link, Kind::Bone),
+            (Some(Kind::Condition), Some(Kind::Pose | Kind::Response)) => true,
+            (Some(Kind::Pose), Some(Kind::Response)) => self.single_input(link, Kind::Pose),
             (Some(Kind::Connection), Some(Kind::Response)) => true,
             (Some(Kind::Bone), Some(Kind::Connection)) => {
                 matches!(
@@ -236,6 +249,34 @@ impl Graph {
             (Some(Kind::Pose | Kind::Condition | Kind::Curve), Some(Kind::Connection)) => true,
             _ => false,
         }
+    }
+
+    fn single_input(&self, wanted: Link, kind: Kind) -> bool {
+        !self.links.iter().any(|link| {
+            link.to == wanted.to
+                && link.from != wanted.from
+                && self
+                    .nodes
+                    .get(&link.from)
+                    .is_some_and(|node| node.data.kind() == kind)
+        })
+    }
+
+    pub fn condition_bone(&self, id: NodeId) -> Option<BoneId> {
+        self.links
+            .iter()
+            .filter(|link| link.to == id)
+            .find_map(|link| match self.nodes[&link.from].data {
+                Data::Bone { bone } => Some(bone),
+                _ => None,
+            })
+    }
+
+    pub fn incoming_conditions(&self, id: NodeId) -> usize {
+        self.links
+            .iter()
+            .filter(|link| link.to == id && self.nodes[&link.from].data.kind() == Kind::Condition)
+            .count()
     }
 
     pub fn remove(&mut self, id: NodeId) {
@@ -252,36 +293,31 @@ impl Graph {
                     Data::Connection { bones, .. } => {
                         bones.iter().any(|bone| selected.contains(bone))
                     }
-                    Data::Condition { source, .. } if selected.contains(source) => true,
+                    Data::Condition { source, .. } => self.condition_bone(id).map_or_else(
+                        || {
+                            selected.contains(source)
+                                || node.scope.iter().any(|bone| selected.contains(bone))
+                        },
+                        |bone| selected.contains(&bone),
+                    ),
                     Data::Response { target, .. } if selected.contains(target) => true,
                     _ => node.scope.iter().any(|bone| selected.contains(bone)),
                 };
                 relevant.then_some(id)
             })
             .collect();
-        // Include neighbors of matching nodes, without following an entire skeleton's graph.
-        let connections: BTreeSet<_> = visible
-            .iter()
-            .copied()
-            .chain(self.links.iter().filter_map(|link| {
-                if visible.contains(&link.from)
-                    && self.nodes[&link.to].data.kind() == Kind::Connection
-                {
-                    Some(link.to)
-                } else if visible.contains(&link.to)
-                    && self.nodes[&link.from].data.kind() == Kind::Connection
-                {
-                    Some(link.from)
-                } else {
-                    None
-                }
-            }))
-            .filter(|id| self.nodes[id].data.kind() == Kind::Connection)
-            .collect();
-        visible.extend(connections.iter().copied());
+        // A linked foreign bone is visible as a source without bringing in its other branches.
+        let mut neighbors = BTreeMap::<NodeId, Vec<NodeId>>::new();
         for link in &self.links {
-            if connections.contains(&link.from) || connections.contains(&link.to) {
-                visible.extend([link.from, link.to]);
+            neighbors.entry(link.from).or_default().push(link.to);
+            neighbors.entry(link.to).or_default().push(link.from);
+        }
+        let mut pending: Vec<_> = visible.iter().copied().collect();
+        while let Some(node) = pending.pop() {
+            for &next in neighbors.get(&node).into_iter().flatten() {
+                if visible.insert(next) && self.nodes[&next].data.kind() != Kind::Bone {
+                    pending.push(next);
+                }
             }
         }
         visible
@@ -509,7 +545,7 @@ impl Project {
     ) -> Self {
         Self {
             format: "KAF.VisualAnatomyProject".into(),
-            version: 1,
+            version: 2,
             coordinates: coordinates(),
             resource,
             anatomy,
@@ -526,7 +562,7 @@ impl Project {
         let mut project: Self = serde_json::from_reader(std::io::BufReader::new(file))
             .map_err(|e| format!("Ошибка чтения проекта KAF: {e}"))?;
         if project.format != "KAF.VisualAnatomyProject"
-            || project.version != 1
+            || !matches!(project.version, 1 | 2)
             || project.resource.subdivision > 1
         {
             return Err("Неподдерживаемый формат проекта KAF.".into());
@@ -625,6 +661,72 @@ mod tests {
     use super::*;
     use crate::{imported_rig::ImportedRig, sculpt::Sculpt};
     use glam::Vec3;
+
+    #[test]
+    fn anatomy_graph_chains_and_combines_conditions() {
+        let mut graph = Graph::default();
+        let bone = graph.bone(3, [0., 0.]);
+        let other_bone = graph.bone(7, [0., 100.]);
+        let condition = |source| Data::Condition {
+            source,
+            motion: Motion::Rotation,
+            axis: 0,
+            positive: true,
+            start: 85.,
+            end: 95.,
+            activation: Activation::InRange,
+        };
+        let trigger = graph.add(condition(3), &[3], [197., 0.]);
+        let second = graph.add(condition(7), &[7], [197., 100.]);
+        let unrelated = graph.add(condition(7), &[7], [197., 200.]);
+        let pose = graph.add(
+            Data::Pose {
+                poses: Poses::default(),
+            },
+            &[3],
+            [394., 0.],
+        );
+        let response = graph.add(
+            Data::Response {
+                target: 7,
+                motion: Motion::Rotation,
+                axis: 0,
+                positive: true,
+                magnitude: 30.,
+            },
+            &[7],
+            [591., 0.],
+        );
+        for (from, to) in [
+            (bone, trigger),
+            (other_bone, second),
+            (other_bone, unrelated),
+            (trigger, pose),
+            (second, pose),
+            (pose, response),
+            (trigger, response),
+        ] {
+            graph.connect(from, to).unwrap();
+        }
+        assert!(graph.connect(other_bone, trigger).is_err());
+        assert!(graph.connect(response, trigger).is_err());
+        assert!(graph.connect(bone, pose).is_err());
+        assert_eq!(graph.condition_bone(trigger), Some(3));
+        assert_eq!(graph.incoming_conditions(pose), 2);
+        assert_eq!(
+            graph.visible(&[3]),
+            BTreeSet::from([bone, other_bone, trigger, second, pose, response])
+        );
+        graph.nodes.get_mut(&pose).unwrap().condition_mode = ConditionMode::Any;
+        let reopened: Graph = serde_json::from_slice(&serde_json::to_vec(&graph).unwrap()).unwrap();
+        assert_eq!(reopened.links.len(), 7);
+        assert!(reopened.nodes[&pose].condition_mode == ConditionMode::Any);
+        assert!(reopened.links.iter().all(|&link| reopened.valid_link(link)));
+        let mut old = serde_json::to_value(&graph.nodes[&pose]).unwrap();
+        old.as_object_mut().unwrap().remove("condition_mode");
+        let legacy: Node = serde_json::from_value(old).unwrap();
+        assert!(legacy.condition_mode == ConditionMode::All);
+    }
 
     #[test]
     fn anatomy_project_round_trip_keeps_graph_pose_and_experiment_isolated() {
@@ -731,13 +833,24 @@ mod tests {
         );
         project.save(&file).unwrap();
         project.save(&file).unwrap();
+        let mut legacy: serde_json::Value =
+            serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+        legacy["version"] = 1.into();
+        for node in legacy["anatomy"]["experiments"][0]["graph"]["nodes"]
+            .as_object_mut()
+            .unwrap()
+            .values_mut()
+        {
+            node.as_object_mut().unwrap().remove("condition_mode");
+        }
+        fs::write(&file, serde_json::to_vec(&legacy).unwrap()).unwrap();
         let mut result = Project::open(&file).unwrap();
         let export = file.with_extension("settings.json");
         project.export(&export).unwrap();
         let settings: serde_json::Value =
             serde_json::from_slice(&fs::read(&export).unwrap()).unwrap();
         assert_eq!(settings["format"], "KAF.AnatomySettings");
-        assert_eq!(settings["version"], 1);
+        assert_eq!(settings["version"], 2);
         assert_eq!(settings["coordinates"]["bone_id"], "glTF node index");
         assert!(Project::open(&export).is_err());
         fs::remove_file(export).unwrap();

@@ -2075,6 +2075,7 @@ impl Editor {
         let display = render::Display {
             joint_weights: false,
             clay: false,
+            topology: Default::default(),
                 opacity: 1.0,
                 body,
                 grid: self.grid,
