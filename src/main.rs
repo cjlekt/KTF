@@ -32,6 +32,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     Ok(shutdown?)
 }
 
+fn default_import_model() -> std::path::PathBuf {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    root.ancestors()
+        .map(|parent| parent.join("женские тела/жт скелет KTF.glb"))
+        .find(|path| path.is_file())
+        .unwrap_or_else(|| root.join("assets/motion-sample.glb"))
+}
+
 fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut args = std::env::args_os().skip(1).peekable();
     if let Some(mode) = args.next_if(|arg| arg == "--bone-lab" || arg == "--bone-lab-audit" || arg == "--bone-lab-v3-audit") {
@@ -99,12 +107,13 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         println!("steps=120, dt=1/120 s, iterations=24, max_volume_error={volume:.6}, penetration_m={penetration:.6}, mean_lateral_growth_m={expansion:.6}");
         return Ok(());
     }
-    let default_model =
-        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../женские тела/жт скелет KTF.glb");
+    let default_model = default_import_model();
     let mut initial_model = args.peek().is_none().then(|| default_model.clone());
     let mut initial_study = None;
     let mut editor = false;
     let mut bone_edit = false;
+    let mut legacy_viewer = false;
+    let mut project = None;
     if args.next_if(|arg| arg == "--prepare-video-study").is_some() {
         let usage = "Usage: ktf --prepare-video-study VIDEO FIRST_FRAME LAST_FRAME";
         let source = args.next().ok_or(usage)?;
@@ -128,6 +137,10 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             editor = true;
             continue;
         }
+        if command == "--legacy-viewer" {
+            legacy_viewer = true;
+            continue;
+        }
         if command == "--rigged-demo" {
             initial_model = Some(default_model.clone());
             continue;
@@ -143,6 +156,10 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         }
         if command == "--video-study" {
             initial_study = Some(std::path::PathBuf::from(path));
+            continue;
+        }
+        if command == "--project" {
+            project = Some(std::path::PathBuf::from(path));
             continue;
         }
         if command != "--import" && command != "--bone-edit" {
@@ -166,8 +183,12 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         Box::new(move |cc| {
             if initial_study.is_none() && !editor {
                 let model = initial_model.as_deref().unwrap_or(&default_model);
-                let viewer = if bone_edit {
+                let viewer = if let Some(path) = project.as_deref() {
+                    model_view::Viewer::new_project(cc, path)
+                } else if bone_edit {
                     model_view::Viewer::new_bone_edit(cc, model)
+                } else if legacy_viewer {
+                    model_view::Viewer::new_legacy(cc, model)
                 } else {
                     model_view::Viewer::new(cc, model)
                 };

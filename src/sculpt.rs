@@ -230,7 +230,7 @@ enum Edit {
 }
 
 #[derive(Serialize, Deserialize)]
-struct EditFile {
+pub(crate) struct EditFile {
     version: u32,
     mesh: String,
     offsets: Vec<(usize, [f32; 3])>,
@@ -431,6 +431,11 @@ impl Sculpt {
     fn read(&self, path: &Path) -> Result<EditFile, String> {
         let data = fs::read(path).map_err(|e| e.to_string())?;
         let edits: EditFile = serde_json::from_slice(&data).map_err(|e| e.to_string())?;
+        self.validate_edit(&edits)?;
+        Ok(edits)
+    }
+
+    pub(crate) fn validate_edit(&self, edits: &EditFile) -> Result<(), String> {
         if edits.version != 1 || edits.mesh != self.fingerprint {
             return Err("Edit file belongs to a different source mesh.".into());
         }
@@ -444,13 +449,28 @@ impl Sculpt {
                     || driver
                         .pose
                         .iter()
-                        .any(|&q| (glam::Quat::from_array(q).length_squared() - 1.0).abs() > 0.01)
+                        .any(|&q| !(0.99..=1.01).contains(&glam::Quat::from_array(q).length_squared()))
                     || !valid_offsets(&driver.offsets, self.offsets.len())
             })
         {
             return Err("Invalid vertices or Driver poses in edit file.".into());
         }
-        Ok(edits)
+        Ok(())
+    }
+
+    pub(crate) fn project_edit(&self) -> EditFile {
+        EditFile { version: 1, mesh: self.fingerprint.clone(), offsets: sparse_offsets(&self.offsets),
+            drivers: self.drivers.clone(), driver_radius: self.driver_radius }
+    }
+
+    pub(crate) fn apply_project_edit(&mut self, file: EditFile) {
+        self.offsets.fill(Vec3::ZERO);
+        for (index, delta) in file.offsets { self.offsets[index] = Vec3::from(delta); }
+        self.drivers = file.drivers;
+        self.driver_radius = file.driver_radius;
+        self.undo.clear();
+        self.redo.clear();
+        self.dirty = false;
     }
 
     pub fn load(&mut self) -> Result<bool, String> {
@@ -479,13 +499,7 @@ impl Sculpt {
         if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
             fs::create_dir_all(parent).map_err(|e| e.to_string())?;
         }
-        let file = EditFile {
-            version: 1,
-            mesh: self.fingerprint.clone(),
-            offsets: sparse_offsets(&self.offsets),
-            drivers: self.drivers.clone(),
-            driver_radius: self.driver_radius,
-        };
+        let file = self.project_edit();
         let json = serde_json::to_vec(&file).map_err(|e| e.to_string())?;
         let temp = path.with_extension(format!("json.{}.tmp", std::process::id()));
         fs::write(&temp, json).map_err(|e| e.to_string())?;

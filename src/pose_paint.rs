@@ -126,7 +126,7 @@ impl PosePaint {
         ));
         painter.circle_filled(pos, 1.8, egui::Color32::WHITE);
     }
-    fn panel(&mut self, ui: &mut egui::Ui) -> bool {
+    fn panel(&mut self, ui: &mut egui::Ui, standalone_save: bool) -> bool {
         let mut changed = false;
         ui.horizontal(|ui| {
             ui.selectable_value(&mut self.relief, false, "Форма");
@@ -169,7 +169,7 @@ impl PosePaint {
             {
                 changed |= s.redo();
             }
-            if ui.button("Сохранить").clicked() {
+            if standalone_save && ui.button("Сохранить").clicked() {
                 self.status = match s.save() {
                     Ok(()) => "Слой сохранён".into(),
                     Err(e) => e,

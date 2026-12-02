@@ -578,6 +578,10 @@ pub struct ImportedRig {
     driver_radius: f32,
     pub driver_normals: Vec<Vec3>,
     pose_rotations: Vec<Quat>,
+    pub(crate) manual_translation_mm: Vec<Vec3>,
+    pub(crate) shoulder_assist_enabled: bool,
+    evaluated_translation: Vec<Vec3>,
+    evaluated_weight_adjustments: Vec<Option<(usize, usize, f32)>>,
     joint_parents: Vec<Option<usize>>,
 }
 
@@ -1103,6 +1107,10 @@ impl ImportedRig {
             authored_arcs,
             functional_girdle: None,
             bone_profiles: Default::default(),
+            manual_translation_mm: Vec::new(),
+            shoulder_assist_enabled: true,
+            evaluated_translation: Vec::new(),
+            evaluated_weight_adjustments: Vec::new(),
             bone_profile_path: None,
             shoulder_weights_ms: None,
             shoulder_motion: Vec::new(),
@@ -1434,18 +1442,68 @@ impl ImportedRig {
     }
 
     pub(crate) fn joint_weights(&self, joint: usize) -> Vec<f32> {
+        let mut index = 0;
         self.meshes
             .iter()
             .flat_map(|mesh| {
                 let slot = mesh
                     .skin
                     .and_then(|skin| self.skins[skin].joints.iter().position(|&id| id == joint));
-                mesh.vertices.iter().map(move |vertex| {
-                    slot.and_then(|slot| vertex.skin_weights().iter().find(|&&(id, _)| id == slot))
-                        .map_or(0.0, |&(_, weight)| weight)
-                })
+                std::iter::repeat_n(slot, mesh.vertices.len()).zip(&mesh.vertices)
+            })
+            .map(|(slot, vertex)| {
+                let adjustment = self.evaluated_weight_adjustments.get(index).copied().flatten();
+                index += 1;
+                let Some(slot) = slot else { return 0.; };
+                let weights = vertex.skin_weights();
+                let Some(&(_, base)) = weights.iter().find(|&&(id, _)| id == slot) else { return 0.; };
+                if let Some((child, parent, fraction)) = adjustment {
+                    if slot == child || slot == parent {
+                        let total: f32 = weights.iter().filter(|(id, _)| *id == child || *id == parent)
+                            .map(|&(_, weight)| weight).sum();
+                        return total * if slot == child { fraction } else { 1. - fraction };
+                    }
+                    return base;
+                }
+                let pair = self.directional_pair(vertex)
+                    .map(|p| (p.slots, p.weights(self.shoulder_motion[p.driver].mix)));
+                weight_of_joint(pair, slot, base)
             })
             .collect()
+    }
+
+    pub(crate) fn anatomy_local(&self, id: usize) -> ([f32; 3], [f32; 4]) {
+        (self.evaluated_translation[id].to_array(), self.pose_rotations[id].to_array())
+    }
+
+    pub(crate) fn anatomy_point(&self, id: usize, local_mm: [f32; 3]) -> Vec3 {
+        self.normalize_point(self.worlds[id].transform_point3(Vec3::from_array(local_mm) * 0.001))
+    }
+
+    pub(crate) fn anatomy_parent_axes(&self, id: usize) -> [Vec3; 4] {
+        let parent = self.nodes[id].parent.map_or(Mat4::IDENTITY, |p| self.worlds[p]);
+        [self.anatomy_point(id, [0.; 3]), parent.x_axis.truncate().normalize_or_zero(),
+            parent.y_axis.truncate().normalize_or_zero(), parent.z_axis.truncate().normalize_or_zero()]
+    }
+
+    pub(crate) fn anatomy_bind(&self) -> impl Iterator<Item = (usize, [Vec3; 2], [[f32; 3]; 2])> + '_ {
+        let mut bind = vec![Mat4::IDENTITY; self.nodes.len()];
+        for &id in &self.order {
+            let node = &self.nodes[id];
+            bind[id] = node.parent.map_or(Mat4::IDENTITY, |p| bind[p]) * node.rest.matrix();
+        }
+        self.joint_ids.iter().copied().map(move |id| {
+            let head = bind[id].w_axis.truncate();
+            let tail = self.display_joint_parents().find(|&(_, parent)| parent == Some(id))
+                .map_or(head, |(child, _)| bind[child].w_axis.truncate());
+            let local = if tail == head || bind[id].determinant() == 0.0 {
+                Vec3::ZERO
+            } else {
+                bind[id].inverse().transform_point3(tail)
+            };
+            (id, [self.normalize_point(head), self.normalize_point(tail)],
+                [[0.; 3], (local * 1000.).to_array()])
+        })
     }
 
     pub(crate) fn joint_axes(&self, joint: usize) -> [Vec3; 4] {
@@ -1686,6 +1744,9 @@ impl ImportedRig {
         arms: [Option<usize>; 4],
         requested: &[Vec3],
     ) -> Option<Vec<Vec3>> {
+        if !self.shoulder_assist_enabled {
+            return None;
+        }
         if self.functional_girdle.as_ref().is_some_and(functional_girdle::FunctionalGirdle::enabled) {
             return None;
         }
@@ -2513,6 +2574,9 @@ impl ImportedRig {
         motion: Option<(&Retarget, &MotionPose)>, drivers: &[(usize, f32)],
         adjustments: &[Option<(usize, usize, f32)>], positions: &mut Vec<Vec3>,
     ) {
+        self.evaluated_weight_adjustments.clear();
+        self.evaluated_weight_adjustments.extend_from_slice(adjustments);
+        self.evaluated_translation.resize(self.nodes.len(), Vec3::ZERO);
         for (i, node) in self.nodes.iter().enumerate() {
             self.local[i] = node.rest;
             self.weights[i].copy_from_slice(&node.weights);
@@ -2583,6 +2647,9 @@ impl ImportedRig {
                 }
             }
         }
+        for (transform, offset) in self.local.iter_mut().zip(&self.manual_translation_mm) {
+            transform.translation += *offset * 0.001;
+        }
         self.pose_rotations.resize(self.nodes.len(), Quat::IDENTITY);
         if clip.is_some() || motion.is_some() || !self.preserve_volume {
             self.clear_manual_arc_history();
@@ -2608,6 +2675,7 @@ impl ImportedRig {
                 .parent
                 .map_or(Mat4::IDENTITY, |id| self.worlds[id]);
             self.pose_rotations[id] = local.rotation.normalize();
+            self.evaluated_translation[id] = local.translation;
             if let Some(arcs) = &mut authored_arcs {
                 let parent = self.nodes[id].parent.map_or(Quat::IDENTITY, |id| arcs.frames[id]);
                 let continuous = arcs.observe(id, self.pose_rotations[id]);

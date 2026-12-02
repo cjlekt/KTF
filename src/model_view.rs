@@ -6,6 +6,9 @@ use glam::{Vec2, Vec3};
 use std::path::Path;
 
 pub(crate) mod audit;
+mod anatomy;
+mod anatomy_graph;
+mod anatomy_project;
 mod bone_edit;
 mod skeleton_display;
 mod workspace;
@@ -1173,15 +1176,15 @@ impl Model {
         self.leg_contact
             .contact_quality
             .set(ContactQuality::default());
-        if self
-            .arms
-            .iter()
-            .flatten()
-            .any(|&id| self.offsets[id].length_squared() > 1e-8)
-        {
+        if self.contact_pose_active() {
             self.leg_contact.separate_chest(&self.surface, &mut points);
         }
         points
+    }
+
+    fn contact_pose_active(&self) -> bool {
+        self.arms.iter().flatten().any(|&id| self.offsets[id].length_squared() > 1e-8)
+            || self.rig.manual_translation_mm.iter().any(|delta| *delta != Vec3::ZERO)
     }
 
     fn surface_with_drivers(&mut self) -> Vec<Vec3> {
@@ -1290,11 +1293,7 @@ impl Model {
 
     fn pose(&mut self) {
         let mut positions = self.surface_with_drivers();
-        let active = self
-            .arms
-            .iter()
-            .flatten()
-            .any(|&id| self.offsets[id].length_squared() > 1e-8);
+        let active = self.contact_pose_active();
         self.leg_contact
             .advance_imported(&self.surface, &mut positions, active);
         self.update_pose_mesh(&positions, true);
@@ -1375,11 +1374,30 @@ pub struct Viewer {
     error: String,
     tool: TouchTool,
     radius: f32,
+    anatomy: Option<anatomy::Editor>,
+    opening_project: Option<anatomy_project::Project>,
 }
 
 impl Viewer {
     pub fn new(cc: &eframe::CreationContext<'_>, path: &Path) -> Self {
+        let mut viewer = Self::new_with_skinning_audit(cc, path, false);
+        viewer.enable_anatomy();
+        anatomy::style(&cc.egui_ctx);
+        viewer
+    }
+
+    pub fn new_legacy(cc: &eframe::CreationContext<'_>, path: &Path) -> Self {
         Self::new_with_skinning_audit(cc, path, false)
+    }
+
+    pub fn new_project(cc: &eframe::CreationContext<'_>, path: &Path) -> Self {
+        let mut viewer = Self::new_with_skinning_audit(cc, Path::new(""), true);
+        viewer.skinning_audit = false;
+        workspace::style(&cc.egui_ctx);
+        viewer.enable_anatomy();
+        anatomy::style(&cc.egui_ctx);
+        viewer.reopen_anatomy_project(&cc.egui_ctx, path);
+        viewer
     }
 
     pub fn new_bone_edit(cc: &eframe::CreationContext<'_>, path: &Path) -> Self {
@@ -1449,8 +1467,12 @@ impl Viewer {
             error: String::new(),
             tool: TouchTool::Camera,
             radius: 0.19,
+            anatomy: None,
+            opening_project: None,
         };
-        viewer.open(&cc.egui_ctx);
+        if !path.as_os_str().is_empty() {
+            viewer.open(&cc.egui_ctx);
+        }
         viewer
     }
 
@@ -1462,7 +1484,7 @@ impl Viewer {
         self.spare_positions = Vec::new();
         self.spare_target = Vec::new();
         let Some(model) = self.model.as_mut() else { return; };
-        if self.skinning_audit {
+        if self.skinning_audit || self.anatomy.as_ref().is_some_and(|editor| !editor.components().contact) {
             return;
         }
         if !crate::core::enabled() || model.leg_contact.chest_faces.is_empty()
@@ -1517,7 +1539,7 @@ impl Viewer {
 
     fn load_level(&mut self, ctx: &egui::Context, level: usize, switch: bool) {
         let root = Path::new(env!("CARGO_MANIFEST_DIR"));
-        let base = root.join("../женские тела/жт скелет KTF.glb");
+        let base = crate::default_import_model();
         let draft = Path::new(self.path.trim().trim_matches('"'));
         let path = if switch {
             self.loaded_path.as_deref().unwrap_or(draft)
@@ -1528,7 +1550,8 @@ impl Viewer {
             .canonicalize()
             .ok()
             .zip(base.canonicalize().ok())
-            .is_some_and(|(a, b)| a == b);
+            .is_some_and(|(a, b)| a == b)
+            && base.file_name().is_some_and(|name| name == "жт скелет KTF.glb");
         if switch && self.alternate.is_some() {
             self.bone_editor = None;
             std::mem::swap(&mut self.model, &mut self.alternate);
@@ -1553,8 +1576,9 @@ impl Viewer {
             path.to_owned()
         };
         let result = ImportedRig::load(&source).and_then(|(mut rig, surface)| {
-            if prepared {
-                let tagged = root.join(format!("work/quad-levels/level{level}.glb"));
+            let tagged = root.ancestors().map(|directory| directory.join(format!("work/quad-levels/level{level}.glb")))
+                .find(|path| path.is_file());
+            if let Some(tagged) = tagged.filter(|_| prepared) {
                 let (tags, other) = ImportedRig::load(&tagged)?;
                 // Preserve the original vertex IDs (including existing saved strokes).
                 let key = |v: Vec3| v.to_array().map(f32::to_bits);
@@ -1580,13 +1604,24 @@ impl Viewer {
             }
             Ok((rig, surface))
         });
-        let (rig, surface) = match result {
+        let (mut rig, surface) = match result {
             Ok(pair) => pair,
             Err(e) => {
                 self.error = e;
                 return;
             }
         };
+        if let Some(project) = &self.opening_project {
+            if let Err(error) = project.validate_rig(&rig, surface.rest.len()) {
+                self.error = error;
+                return;
+            }
+            rig.bone_profiles = project.geometric_profiles.clone();
+            if let Err(error) = rig.rebuild_functional_girdle(&surface) {
+                self.error = error;
+                return;
+            }
+        }
         let limit = self.renderer.device.limits().max_buffer_size;
         let faces = surface.body_faces.len() as u64;
         if faces * 4 * std::mem::size_of::<crate::microstructure::Vertex>() as u64 > limit
@@ -1616,6 +1651,14 @@ impl Viewer {
             mesh,
         };
         model.paint.bind(&model.rig, &model.surface);
+        if let Some(project) = &self.opening_project {
+            for (layer, snapshot) in model.paint.layers.iter().zip(&project.geometry_layers) {
+                if let Err(error) = layer.validate_edit(snapshot) {
+                    self.error = error;
+                    return;
+                }
+            }
+        }
         if !switch {
             self.loaded_path = Some(path.to_owned());
         }
@@ -1634,6 +1677,11 @@ impl Viewer {
         }
         self.level = level;
         self.model = Some(model);
+        if let Some(project) = self.opening_project.take() {
+            self.apply_anatomy_document(project);
+        } else if self.anatomy.is_some() && !switch {
+            self.reset_anatomy_document();
+        }
         self.bone_editor = None;
         self.bone_profiles_pending = false;
         self.error.clear();
@@ -1643,6 +1691,9 @@ impl Viewer {
         self.skeleton_part = None;
         self.load_geometric_bones();
         self.attach_core(ctx);
+        if self.anatomy.as_ref().is_some_and(|editor| !editor.components().contact) {
+            self.refresh_anatomy_pose();
+        }
         let model = self.model.as_ref().unwrap();
         render::init(&self.renderer, &model.mesh.vertices, &model.mesh.indices);
         render::set_imported_materials(&self.renderer, &model.rig.appearance);
@@ -1729,7 +1780,7 @@ impl eframe::App for Viewer {
             self.skeleton = self.layout.display;
             if self.layout.active == Workspace::Skeleton { self.enter_bone_edit(); }
         }
-        if !self.skinning_audit || keyboard_editor {
+        if (self.anatomy.is_none() && !self.skinning_audit) || keyboard_editor {
             let locked = self.bone_editor.as_ref().is_some_and(|editor| editor.active_mode && editor.has_draft())
                 || self.model.as_ref().is_some_and(|model| model.paint.stroke.is_some());
             let wanted = self.layout.bar(ctx, self.model.is_some(), locked);
@@ -1753,14 +1804,21 @@ impl eframe::App for Viewer {
                         model.rig.bone_profiles = profiles;
                         self.bone_profiles_pending = true;
                     }
+                    self.mark_anatomy_dirty();
                 }
             }
             self.persist_layout(ctx);
             return;
         }
         if let Some(path) = ctx.input(|i| i.raw.dropped_files.iter().find_map(|f| f.path.clone())) {
-            self.path = path.to_string_lossy().into_owned();
-            self.open(ctx);
+            if self.anatomy.as_ref().is_some_and(anatomy::Editor::dirty) {
+                self.error = "Сначала сохраните проект или откройте файл через меню.".into();
+            } else if self.anatomy.is_some() && path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("json")) {
+                self.reopen_anatomy_project(ctx, &path);
+            } else {
+                self.path = path.to_string_lossy().into_owned();
+                self.open(ctx);
+            }
         }
         let mut changed = false;
         let mut refresh_colors = false;
@@ -1774,7 +1832,7 @@ impl eframe::App for Viewer {
                 }
             }
         }
-        let panels = self.workspace_panels(ctx);
+        let panels = if self.anatomy.is_some() { self.anatomy_panels(ctx) } else { self.workspace_panels(ctx) };
         changed |= panels.pose;
         refresh_colors |= panels.colors;
         self.persist_layout(ctx);
@@ -1783,9 +1841,21 @@ impl eframe::App for Viewer {
             ctx.request_repaint();
             return;
         }
-        let tool = if self.layout.active == Workspace::Tissue || self.skinning_audit { self.tool } else { TouchTool::Camera };
+        let anatomy_contact = self.anatomy.as_ref().map(|editor| editor.components().contact);
+        let tool = if anatomy_contact == Some(true) || self.layout.active == Workspace::Tissue || self.skinning_audit {
+            self.tool
+        } else { TouchTool::Camera };
         egui::CentralPanel::default().show(ctx, |ui| {
+            let (rect, response) = ui.allocate_exact_size(ui.available_size(), egui::Sense::click_and_drag());
+            if rect.width() < 1.0 || rect.height() < 1.0 { return; }
+            if self.anatomy.is_some() {
+                changed |= self.anatomy_viewport_gesture(ui, rect, &response);
+            }
+            let anatomy_drag = self.anatomy_is_dragging();
             let Some(model) = &mut self.model else {
+                ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER,
+                    "Откройте модель или проект через меню «Файл»",
+                    egui::FontId::proportional(17.), egui::Color32::GRAY);
                 return;
             };
             let touch_result = self.touch_owner.as_mut().and_then(|owner| owner.poll());
@@ -1796,10 +1866,6 @@ impl eframe::App for Viewer {
                 None => {}
             }
             let touch_busy = self.touch_owner.as_ref().is_some_and(|owner| owner.busy());
-            let (rect, response) = ui.allocate_exact_size(ui.available_size(), egui::Sense::drag());
-            if rect.width() < 1.0 || rect.height() < 1.0 {
-                return;
-            }
             let delta = response.drag_delta();
             let delta = Vec2::new(delta.x, delta.y);
             if response.dragged_by(egui::PointerButton::Middle) {
@@ -1807,6 +1873,7 @@ impl eframe::App for Viewer {
             }
             if response.dragged_by(egui::PointerButton::Secondary)
                 || (tool == TouchTool::Camera
+                    && !anatomy_drag
                     && response.dragged_by(egui::PointerButton::Primary))
             {
                 self.camera.orbit(delta);
@@ -1814,8 +1881,15 @@ impl eframe::App for Viewer {
             if response.hovered() {
                 self.camera.zoom(ui.input(|i| i.raw_scroll_delta.y));
             }
+            if let Some(editor) = &self.anatomy {
+                anatomy::backdrop(ui, rect, &self.camera, editor.floor_y);
+            }
             if changed {
-                if self.skinning_audit {
+                if anatomy_contact == Some(false) {
+                    model.skinning_only(true, &mut self.spare_positions);
+                    model.add_pose_drivers(&mut self.spare_positions);
+                    model.update_pose_mesh(&self.spare_positions, true);
+                } else if self.skinning_audit {
                     model.skinning_only(true, &mut self.spare_positions);
                     model.update_pose_mesh(&self.spare_positions, false);
                 } else if self.core.is_some() {
@@ -1858,6 +1932,9 @@ impl eframe::App for Viewer {
                             if model.record_paint(!escape) && !model.paint.relief { self.core_dirty = true; }
                             else { model.refresh_published_mesh(); }
                         } else { model.finish_paint(!escape); }
+                        if !escape {
+                            if let Some(editor) = &mut self.anatomy { editor.mark_dirty(); }
+                        }
                         changed = true;
                     } else if let Some(pos) = cursor {
                         let eye = self.camera.position();
@@ -2049,6 +2126,8 @@ impl eframe::App for Viewer {
                     opacity: self.skeleton.opacity,
                     grid: self.show_polygon_strain,
                     mask: self.show_chest_mask || weights.is_some(),
+                    joint_weights: weights.is_some(),
+                    clay: self.anatomy.as_ref().is_some_and(|editor| editor.clay),
                     relief: false,
                     normal_map: model.rig.appearance.reference_normal,
                     animated_folds: model.skin.is_some(),
@@ -2077,7 +2156,11 @@ impl eframe::App for Viewer {
                 None
             };
             let overlay = skeleton_display::Overlay::new(ui, rect, &self.camera, depth);
-            if display.ordinary {
+            if let Some(editor) = &mut self.anatomy {
+                if anatomy::overlay(editor, model, &overlay, &response, display, &self.geometric_bones, tool == TouchTool::Camera) {
+                    ctx.request_repaint();
+                }
+            } else if display.ordinary {
                 for (id, [a, b]) in model.rig.joint_ids.iter().copied().zip(model.rig.bones()) {
                     let active = self.skeleton_part.is_none() && model.joint == Some(id);
                     if display.isolate && !active { continue; }
@@ -2088,7 +2171,7 @@ impl eframe::App for Viewer {
                     if display.names { overlay.label(b, &model.rig.joint_label(id), color); }
                 }
             }
-            if display.polygonal {
+            if self.anatomy.is_none() && display.polygonal {
                 for bone in &self.geometric_bones {
                     let active = self.skeleton_part == Some(bone.name);
                     if display.isolate && !active { continue; }

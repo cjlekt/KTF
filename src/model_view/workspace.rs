@@ -285,7 +285,7 @@ impl super::Viewer {
                     });
                     ui.selectable_value(&mut self.tool, TouchTool::Driver, "Driver-кисть");
                     if self.tool == TouchTool::Driver {
-                        if model.paint.panel(ui) {
+                        if model.paint.panel(ui, true) {
                             if model.paint.relief {
                                 model.refresh_published_mesh();
                                 refresh_colors = true;

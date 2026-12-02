@@ -479,6 +479,20 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
         let palette = mix(neutral, select(cold, hot, display_strain >= 0.0), abs(display_strain));
         color = palette * (0.72 + 0.28 * max(0.0, dot(smooth_normal, light)));
     }
+    if camera.display_style.z > 0.5 {
+        let lit = 0.36 + 0.47 * max(0.0, dot(normal, light)) + 0.16 * fill;
+        color = vec3(0.208, 0.226, 0.253) * lit
+            + vec3(0.58, 0.61, 0.66) * specular * 0.11;
+    }
+    if camera.display_style.y > 0.5 {
+        let weight = clamp(in.edge_and_mask.y, 0.0, 1.0);
+        let low = vec3(0.050, 0.178, 0.604);
+        let middle = vec3(0.051, 0.508, 0.283);
+        let high = vec3(0.888, 0.122, 0.058);
+        let palette = select(mix(low, middle, weight * 2.0),
+            mix(middle, high, weight * 2.0 - 1.0), weight >= 0.5);
+        color = palette;
+    }
     let tile = in.uv * vec2(18.0, 14.0);
     let distance_to_edge = abs(fract(tile + 0.5) - 0.5);
     let pixel = max(fwidth(tile), vec2(0.00001));

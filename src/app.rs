@@ -2073,6 +2073,8 @@ impl Editor {
             }
         }
         let display = render::Display {
+            joint_weights: false,
+            clay: false,
                 opacity: 1.0,
                 body,
                 grid: self.grid,

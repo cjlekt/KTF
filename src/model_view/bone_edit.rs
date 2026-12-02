@@ -1399,6 +1399,8 @@ impl Editor {
                 opacity: self.display.opacity,
                 grid: false,
                 mask: false,
+                joint_weights: false,
+                clay: false,
                 relief: false,
                 normal_map: false,
                 animated_folds: false,

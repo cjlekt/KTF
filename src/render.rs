@@ -472,6 +472,8 @@ pub struct Display {
     pub body: bool,
     pub opacity: f32,
     pub mask: bool,
+    pub joint_weights: bool,
+    pub clay: bool,
     pub relief: bool,
     pub normal_map: bool,
     pub animated_folds: bool,
@@ -592,7 +594,8 @@ impl egui_wgpu::CallbackTrait for DrawSurface {
                 u8::from(self.display.lighting.scattering) as f32,
             ],
             backlight: lamp.extend(self.display.lighting.intensity).to_array(),
-            display_style: [self.display.opacity, 0.0, 0.0, 0.0],
+            display_style: [self.display.opacity, u8::from(self.display.joint_weights) as f32,
+                u8::from(self.display.clay) as f32, 0.0],
         };
         queue.write_buffer(&gpu.uniforms, 0, bytemuck::bytes_of(&uniforms));
         Vec::new()

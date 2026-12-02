@@ -836,6 +836,8 @@ impl Lab {
                     grid: self.grid,
                     polygon_strain: true,
                     mask: false,
+                    joint_weights: false,
+                    clay: false,
                     relief: false,
                     normal_map: false,
                     animated_folds: false,

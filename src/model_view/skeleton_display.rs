@@ -107,6 +107,17 @@ impl<'a> Overlay<'a> {
             .filter(|_| visible(self.camera.visibility_eye(point), point, self.depth))
     }
 
+    pub(super) fn hit_segment(&self, a: Vec3, b: Vec3, cursor: Pos2, radius: f32) -> Option<(f32, f32)> {
+        let start = screen(self.matrix, self.rect, a)?;
+        let end = screen(self.matrix, self.rect, b)?;
+        let delta = end - start;
+        let t = ((cursor - start).dot(delta) / delta.length_sq().max(0.001)).clamp(0., 1.);
+        let distance = cursor.distance(start + delta * t);
+        let point = a.lerp(b, t);
+        let eye = self.camera.visibility_eye(point);
+        (distance <= radius && visible(eye, point, self.depth)).then_some((distance, eye.distance(point)))
+    }
+
     pub(super) fn line(&self, a: Vec3, b: Vec3, width: f32, color: Color32) {
         let project = |p| screen(self.matrix, self.rect, p);
         let Some((start, end)) = project(a).zip(project(b)) else {
