@@ -1,5 +1,6 @@
 mod app;
 mod body_mesh;
+mod bone_lab;
 mod camera;
 mod core;
 mod data;
@@ -33,6 +34,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut args = std::env::args_os().skip(1).peekable();
+    if let Some(mode) = args.next_if(|arg| arg == "--bone-lab" || arg == "--bone-lab-audit") {
+        let data = if mode == "--bone-lab-audit" {
+            let path = std::path::PathBuf::from(args.next().ok_or("Usage: ktf --bone-lab-audit NEW_DIRECTORY")?);
+            std::fs::create_dir(&path)?;
+            Some(path)
+        } else { None };
+        if args.next().is_some() { return Err("Usage: ktf --bone-lab | --bone-lab-audit NEW_DIRECTORY".into()); }
+        return bone_lab::run(data);
+    }
     if args.next_if(|arg| arg == "--g2-aabb").is_some() {
         let usage = "Usage: ktf --g2-aabb POSITIONS_F32 VERTICES OUTPUT_JSON";
         let source = args.next().ok_or(usage)?;
