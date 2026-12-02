@@ -10,7 +10,7 @@ use eframe::{
     egui_wgpu,
 };
 use glam::{Vec2, Vec3};
-use library::{Guides, Kind, Template, ADAPTIVE, AFR, AFR_V2};
+use library::{Guides, Kind, Template, ADAPTIVE, AFR, AFR_V2, AFR_V3};
 
 use crate::{
     camera::{plane_intersection, Camera},
@@ -20,7 +20,7 @@ use scene::{Bone, Scene};
 
 const TITLE: &str = "KAF — Anatomical Bone Lab";
 
-pub fn run(audit: Option<PathBuf>) -> Result<(), Box<dyn std::error::Error>> {
+pub fn run(audit: Option<PathBuf>, zonal_audit: bool) -> Result<(), Box<dyn std::error::Error>> {
     let options = eframe::NativeOptions {
         renderer: eframe::Renderer::Wgpu,
         depth_buffer: render::DEPTH_BITS,
@@ -37,7 +37,7 @@ pub fn run(audit: Option<PathBuf>) -> Result<(), Box<dyn std::error::Error>> {
                 .wgpu_render_state
                 .clone()
                 .ok_or("Нет WGPU для лаборатории")?;
-            Ok(Box::new(Lab::new(renderer, audit)))
+            Ok(Box::new(Lab::new(renderer, audit, zonal_audit)))
         }),
     )?;
     Ok(())
@@ -78,6 +78,8 @@ struct Lab {
     afr_transverse: bool,
     afr_poles: bool,
     afr_resistance: bool,
+    quad_layers: drawing::QuadLayers,
+    quad_flow: bool,
     joints: bool,
     tool: Tool,
     vertex: Option<usize>,
@@ -92,10 +94,11 @@ struct Lab {
 }
 
 impl Lab {
-    fn new(renderer: egui_wgpu::RenderState, audit: Option<PathBuf>) -> Self {
+    fn new(renderer: egui_wgpu::RenderState, audit: Option<PathBuf>, zonal_audit: bool) -> Self {
         let templates = library::templates();
         let scene = Scene::assembly(&templates, ADAPTIVE);
         let other_scene = Scene::assembly(&templates, 1);
+        let audit = audit.map(|path| audit::Audit::new(path, &templates, zonal_audit));
         let mut lab = Self {
             templates,
             scene,
@@ -116,6 +119,8 @@ impl Lab {
             afr_transverse: false,
             afr_poles: false,
             afr_resistance: false,
+            quad_layers: drawing::QuadLayers::default(),
+            quad_flow: false,
             joints: false,
             tool: Tool::Select,
             vertex: None,
@@ -126,7 +131,7 @@ impl Lab {
             dirty: true,
             file: "shoulder-adaptive".into(),
             status: String::new(),
-            audit: audit.map(audit::Audit::new),
+            audit,
         };
         lab.view(0.38, 0.12, false);
         lab.frame_scene();
@@ -157,7 +162,11 @@ impl Lab {
         if self.selected != id {
             self.vertex = None;
             self.selected = id;
-            self.dirty |= self.isolated || self.overlay || self.afr_resistance;
+            self.dirty |= self.isolated
+                || self.overlay
+                || self.afr_resistance
+                || self.quad_layers != drawing::QuadLayers::default()
+                || self.deviations;
         }
     }
 
@@ -250,6 +259,7 @@ impl Lab {
                     ADAPTIVE => "Адаптивная",
                     AFR => "AFR V1",
                     AFR_V2 => "AFR V2",
+                    AFR_V3 => "AFR V3",
                     _ => unreachable!(),
                 };
                 ui.selectable_value(&mut lod, other.lod, name);
@@ -413,7 +423,7 @@ impl Lab {
             let rib = self
                 .templates
                 .iter()
-                .find(|t| t.kind == Kind::Rib && t.lod == AFR_V2)
+                .find(|t| t.kind == Kind::Rib && t.lod == AFR_V3)
                 .unwrap();
             let result = self.scene.add(rib);
             if result.is_ok() {
@@ -538,7 +548,7 @@ impl Lab {
             }
         });
         let bone = self.selection().map(|i| &self.scene.bones[i]);
-        if bone.is_some_and(|b| b.lod == AFR_V2) {
+        if bone.is_some_and(|b| matches!(b.lod, AFR_V2 | AFR_V3)) {
             ui.horizontal_wrapped(|ui| {
                 ui.checkbox(&mut self.afr_axis, "Главная ось AFR");
                 ui.checkbox(&mut self.afr_closed_curve, "Замкнутая направляющая");
@@ -559,12 +569,33 @@ impl Lab {
                 ui.checkbox(&mut self.afr_sections, "Сечения AFR");
             });
         }
+        if self
+            .selection()
+            .is_some_and(|i| self.scene.bones[i].lod == AFR_V3)
+        {
+            ui.horizontal_wrapped(|ui| {
+                ui.checkbox(&mut self.quad_flow, "Ряды полигонов");
+                for (value, label) in [
+                    (&mut self.quad_layers.zones, "Зоны"),
+                    (&mut self.quad_layers.faces, "Квады и треугольники"),
+                    (&mut self.quad_layers.conflicts, "Конфликты"),
+                    (&mut self.quad_layers.diffusion, "Диффузия"),
+                    (&mut self.quad_layers.smoothness, "Плавность"),
+                ] {
+                    if ui.checkbox(value, label).changed() {
+                        self.dirty = true;
+                    }
+                }
+            });
+        }
     }
 
     fn rebuild(&mut self) {
         let selected = self.selected;
         let isolated = self.isolated;
         let templates = &self.templates;
+        let mut quad = self.quad_layers;
+        quad.deviation = self.deviations && quad != drawing::QuadLayers::default();
         self.mesh.update(
             self.scene
                 .bones
@@ -584,6 +615,7 @@ impl Lab {
             self.scene.bones.len(),
             self.deviations,
             if self.afr_resistance { selected } else { None },
+            selected.map(|id| (id, quad)),
         );
         if self.overlay {
             if let Some(b) = self
@@ -838,6 +870,23 @@ impl Lab {
                         }
                     }
                 };
+                if self.quad_flow {
+                    if let Some(data) = &t.quad_diagnostics {
+                        let points = self.mesh.points(i);
+                        for (edges, color) in [
+                            (&data.along, Color32::from_rgb(113, 250, 168)),
+                            (&data.around, Color32::from_rgb(105, 181, 255)),
+                        ] {
+                            for &[a, b] in edges {
+                                let pair = drawing::screen(matrix, rect, points[a])
+                                    .zip(drawing::screen(matrix, rect, points[b]));
+                                if let Some((a, b)) = pair {
+                                    painter.line_segment([a, b], Stroke::new(1.0_f32, color));
+                                }
+                            }
+                        }
+                    }
+                }
                 if let Some(guides) = &t.closed_guides {
                     if self.afr_axis {
                         draw(&guides.axis, Stroke::new(1.5_f32, Color32::LIGHT_RED));
@@ -961,7 +1010,51 @@ impl Lab {
                     .then(|| self.template(bone).closed_guides.as_ref())
                     .flatten()
             });
-        if let Some(guide) = resistance {
+        let zonal = self.selection().is_some_and(|i| {
+            let bone = &self.scene.bones[i];
+            bone.lod == AFR_V3 && !bone.is_edited()
+        }) && self.quad_layers != drawing::QuadLayers::default();
+        if zonal {
+            if self.quad_layers.zones {
+                ui.horizontal_wrapped(|ui| {
+                    for (name, color) in [
+                        "Ствол",
+                        "Округлая",
+                        "Сужение",
+                        "Вогнутая",
+                        "Выступ",
+                        "Переход",
+                        "Риск",
+                        "Суставная",
+                    ]
+                    .into_iter()
+                    .zip(drawing::ZONE_COLORS)
+                    {
+                        let [r, g, b] = color.map(|x| (x.sqrt() * 255.) as u8);
+                        ui.colored_label(Color32::from_rgb(r, g, b), name);
+                    }
+                });
+            }
+            let mut labels = Vec::new();
+            if self.quad_layers.faces {
+                labels.push("Квады бирюзовые, треугольники оранжевые");
+            }
+            if self.quad_layers.conflicts {
+                labels.push("Конфликты пурпурные");
+            }
+            if self.quad_layers.diffusion {
+                labels.push("Диффузия зелёная");
+            }
+            if self.quad_layers.smoothness {
+                labels.push("Синий 0°, красный 45° и выше");
+            }
+            if self.deviations {
+                labels.push("Отклонение 0–2 мм");
+            }
+            if !labels.is_empty() {
+                ui.small(labels.join(" · "));
+            }
+        } else if let Some(guide) = resistance {
             ui.small(format!(
                 "Безразмерное сопротивление · серый 0 → красный {:.3} и выше (P95)",
                 guide.resistance_limit

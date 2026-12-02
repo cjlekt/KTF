@@ -36,6 +36,68 @@ enum Coloring {
     Plain,
     Deviation,
     Resistance,
+    Quad(QuadLayers),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+pub(super) struct QuadLayers {
+    pub zones: bool,
+    pub faces: bool,
+    pub conflicts: bool,
+    pub diffusion: bool,
+    pub smoothness: bool,
+    pub deviation: bool,
+}
+
+pub(super) const ZONE_COLORS: [[f32; 3]; 8] = [
+    [0.20, 0.48, 0.80],
+    [0.22, 0.72, 0.55],
+    [0.78, 0.56, 0.14],
+    [0.47, 0.22, 0.66],
+    [0.84, 0.32, 0.11],
+    [0.16, 0.62, 0.70],
+    [0.67, 0.18, 0.34],
+    [0.72, 0.69, 0.40],
+];
+
+impl QuadLayers {
+    fn color(self, template: &Template, face: usize, vertex: usize) -> [f32; 3] {
+        let data = template.quad_diagnostics.as_ref().unwrap();
+        let count = template.quads.len();
+        let quad = face < 2 * count;
+        let polygon = if quad { face / 2 } else { face - count };
+        let mut color = Vec3::splat(0.35);
+        if self.zones {
+            color = Vec3::from_array(ZONE_COLORS[data.zones[polygon]]);
+        }
+        if self.faces {
+            let face_color = if quad {
+                Vec3::new(0.05, 0.52, 0.65)
+            } else {
+                Vec3::new(0.94, 0.32, 0.045)
+            };
+            color = color.lerp(face_color, if self.zones { 0.45 } else { 1.0 });
+        }
+        if self.smoothness {
+            let t = (data.smoothness[vertex] / 45.).clamp(0., 1.);
+            color = color.lerp(
+                Vec3::new(0.05, 0.44, 0.76).lerp(Vec3::new(0.93, 0.13, 0.10), t),
+                0.72,
+            );
+        }
+        if self.deviation {
+            let t = (template.deviation[vertex] / 0.002).clamp(0., 1.);
+            color = color.lerp(Vec3::splat(0.33).lerp(Vec3::new(0.92, 0.13, 0.08), t), 0.7);
+        }
+        if self.diffusion && data.diffusion[polygon] {
+            color = color.lerp(Vec3::new(0.08, 0.76, 0.20), 0.38);
+        }
+        if self.conflicts && (data.conflicts[polygon] || data.remaining[polygon]) {
+            color = color.lerp(Vec3::new(0.85, 0.06, 0.66),
+                               if data.remaining[polygon] { 0.90 } else { 0.40 });
+        }
+        color.to_array()
+    }
 }
 
 #[derive(Default)]
@@ -61,6 +123,7 @@ impl Cache {
         count: usize,
         deviation_view: bool,
         resistance_view: Option<u64>,
+        quad_view: Option<(u64, QuadLayers)>,
     ) {
         self.vertices.clear();
         self.parts.resize_with(count, Part::default);
@@ -70,7 +133,15 @@ impl Cache {
         for (i, bone, t) in meshes {
             let part = &mut self.parts[i];
             part.visible = true;
-            let coloring = if resistance_view == Some(bone.id)
+            let quad_mode = quad_view.filter(|(id, layers)| {
+                *id == bone.id
+                    && *layers != QuadLayers::default()
+                    && t.quad_diagnostics.is_some()
+                    && !bone.is_edited()
+            });
+            let coloring = if let Some((_, layers)) = quad_mode {
+                Coloring::Quad(layers)
+            } else if resistance_view == Some(bone.id)
                 && t.closed_guides.is_some()
                 && !bone.is_edited()
             {
@@ -139,6 +210,12 @@ impl Part {
                 v.position = self.points[id].to_array();
                 v.normal = normal.into();
                 v.edge_and_mask[1] = match coloring {
+                    Coloring::Quad(layers) => {
+                        let [r, g, b] = layers.color(t, face, id);
+                        v.edge_and_mask[0] = -2.0;
+                        v.uv = [r, g];
+                        b
+                    }
                     Coloring::Resistance => {
                         let guide = t.closed_guides.as_ref().unwrap();
                         0.5 + 0.5 * (guide.resistance[id] / guide.resistance_limit).clamp(0., 1.)
@@ -172,14 +249,42 @@ mod tests {
         let id = scene.add(mesh).unwrap();
         let bone = &scene.bones[0];
         let mut cache = Cache::default();
-        cache.update(std::iter::once((0, bone, mesh)), 1, false, Some(id));
+        cache.update(std::iter::once((0, bone, mesh)), 1, false, Some(id), None);
         for (&idx, v) in mesh.triangles.iter().flatten().zip(&cache.vertices) {
             let intensity =
                 0.5 + 0.5 * (guide.resistance[idx] / guide.resistance_limit).clamp(0., 1.);
             assert_eq!(v.edge_and_mask[1], intensity);
         }
-        cache.update(std::iter::once((0, bone, mesh)), 1, false, None);
+        cache.update(std::iter::once((0, bone, mesh)), 1, false, None, None);
         assert!(cache.vertices.iter().all(|v| v.edge_and_mask[1] == 0.5));
+    }
+
+    #[test]
+    fn zonal_palette_is_selected_per_polygon() {
+        let templates = library::templates();
+        let mesh = templates.iter().find(|t| t.lod == library::AFR_V3).unwrap();
+        let mut scene = Scene::default();
+        let id = scene.add(mesh).unwrap();
+        let layers = QuadLayers {
+            zones: true,
+            ..Default::default()
+        };
+        let bone = &scene.bones[0];
+        let mut cache = Cache::default();
+        cache.update(
+            std::iter::once((0, bone, mesh)),
+            1,
+            false,
+            None,
+            Some((id, layers)),
+        );
+        for (face, vertices) in cache.vertices.chunks_exact(3).enumerate() {
+            let expected = layers.color(mesh, face, 0);
+            assert!(vertices
+                .iter()
+                .all(|v| v.edge_and_mask[0] == -2.
+                    && [v.uv[0], v.uv[1], v.edge_and_mask[1]] == expected));
+        }
     }
 
     #[test]
@@ -195,6 +300,7 @@ mod tests {
             scene.bones.iter().enumerate().map(|(i, b)| (i, b, &ts[0])),
             2,
             false,
+            None,
             None,
         );
         for tri in cache.vertices.chunks_exact(3) {

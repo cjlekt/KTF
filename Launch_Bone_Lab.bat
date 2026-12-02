@@ -3,9 +3,9 @@ setlocal
 chcp 65001 >nul
 
 set "KTF_BONE_LAB_ROOT=D:\KTF"
-set "KTF_BONE_LAB_EXE=%KTF_BONE_LAB_ROOT%\work\kaf-afr-v2-target\debug\ktf.exe"
-rem Validated AFR V2 build. Mesh and guide resources are embedded in the EXE.
-set "KTF_BONE_LAB_SHA256=45DF822D55CE13534C6344343B0638D3C71D8FEF3792EACE769F1CDB5E2EA648"
+set "KTF_BONE_LAB_EXE=%KTF_BONE_LAB_ROOT%\work\kaf-afr-v3-target\debug\ktf.exe"
+rem Validated AFR V3 build. Mesh and guide resources are embedded in the EXE.
+set "KTF_BONE_LAB_SHA256=849D00FF567C808DE34E75A18C61410B2E2F80835C8E14EEC8E09D343082EF2E"
 
 if not exist "%KTF_BONE_LAB_EXE%" (
     echo Ошибка: сборка лаборатории костей не найдена.

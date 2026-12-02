@@ -490,8 +490,12 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
     let model_lines = select(1.0 - smoothstep(0.08, 0.8, edge_px), polygon_lines, camera.details.z > 1.5);
     let grid = select(max(lines.x, lines.y), model_lines, body);
     var linear = mix(color, vec3(0.035, 0.02, 0.019), grid * camera.eye_and_grid.w * 0.79);
-    // Anatomical Bone Lab reserves a negative edge marker for the reference mesh.
-    if in.edge_and_mask.x < -0.5 {
+    // Bone Lab reserves negative edge markers for explicit diagnostics and reference wire.
+    if in.edge_and_mask.x < -1.5 {
+        let diagnostic = vec3(in.uv, in.edge_and_mask.y);
+        linear = mix(diagnostic * (0.72 + 0.28 * max(0.0, dot(smooth_normal, light))),
+                     vec3(0.035, 0.02, 0.019), polygon_lines * camera.eye_and_grid.w * 0.79);
+    } else if in.edge_and_mask.x < -0.5 {
         if polygon_lines < 0.5 { discard; }
         linear = vec3(0.075, 0.73, 0.94);
     }

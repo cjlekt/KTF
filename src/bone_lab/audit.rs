@@ -10,6 +10,7 @@ struct Capture {
     name: String,
     overlay: bool,
     deviations: bool,
+    diagnostics: u8,
 }
 
 pub(super) struct Audit {
@@ -19,11 +20,47 @@ pub(super) struct Audit {
     orbit: Option<Instant>,
     frames: Vec<f64>,
     finished: bool,
+    zonal: bool,
 }
 
 impl Audit {
-    pub fn new(output: PathBuf) -> Self {
+    pub fn new(output: PathBuf, templates: &[Template], zonal: bool) -> Self {
         let mut shots = std::collections::VecDeque::new();
+        if zonal {
+            for kind in [Kind::Humerus, Kind::Rib] {
+                for (lod, label, diagnostics) in [
+                    (AFR, "v1-wire", 0),
+                    (AFR_V2, "v2-wire", 0),
+                    (AFR_V3, "v3-wire", 0),
+                    (AFR_V3, "v3-zones", 1),
+                    (AFR_V3, "v3-guides", 2),
+                ] {
+                    let index = templates
+                        .iter()
+                        .position(|t| t.kind == kind && t.lod == lod)
+                        .unwrap();
+                    shots.push_back(Capture {
+                        template: Some(index),
+                        yaw: 0.23,
+                        pitch: 0.07,
+                        grid: true,
+                        name: format!("{}-{label}", kind.id()),
+                        overlay: false,
+                        deviations: false,
+                        diagnostics,
+                    });
+                }
+            }
+            return Self {
+                output,
+                shots,
+                capture: None,
+                orbit: None,
+                frames: Vec::new(),
+                finished: false,
+                zonal,
+            };
+        }
         for (index, name) in ["humerus", "scapula", "clavicle", "rib-cage"]
             .into_iter()
             .enumerate()
@@ -38,6 +75,7 @@ impl Audit {
                         name: format!("{name}-lod{lod}-{view}"),
                         overlay: false,
                         deviations: false,
+                        diagnostics: 0,
                     });
                 }
             }
@@ -52,6 +90,7 @@ impl Audit {
                     name: format!("{name}-{view}"),
                     overlay,
                     deviations,
+                    diagnostics: 0,
                 });
             }
         }
@@ -68,6 +107,7 @@ impl Audit {
                 name: name.into(),
                 overlay: false,
                 deviations: false,
+                diagnostics: 0,
             });
         }
         Self {
@@ -77,6 +117,7 @@ impl Audit {
             orbit: None,
             frames: Vec::new(),
             finished: false,
+            zonal,
         }
     }
 
@@ -146,13 +187,23 @@ impl Audit {
             lab.deviations = shot.deviations;
             lab.axes = false;
             lab.joints = false;
+            lab.quad_layers.zones = shot.diagnostics == 1;
+            lab.quad_layers.faces = shot.diagnostics == 1;
+            lab.afr_closed_curve = shot.diagnostics == 2;
+            lab.afr_longitudinal = shot.diagnostics == 2;
+            lab.afr_transverse = shot.diagnostics == 2;
+            lab.afr_poles = shot.diagnostics == 2;
             lab.dirty = true;
             lab.view(shot.yaw, shot.pitch, false);
             lab.frame_scene();
             if let Some(index) = shot.template {
                 // All comparisons use the LOD 0 bounds, also used to center its
                 // descendants. Decimation must not alter viewport framing.
-                let source = &lab.templates[(index / LEVEL_COUNT) * LEVEL_COUNT];
+                let source = lab
+                    .templates
+                    .iter()
+                    .find(|t| t.lod == 0 && t.kind == lab.templates[index].kind)
+                    .unwrap();
                 let lo = source.points.iter().copied().reduce(Vec3::min).unwrap();
                 let hi = source.points.iter().copied().reduce(Vec3::max).unwrap();
                 lab.camera
@@ -163,6 +214,9 @@ impl Audit {
             )));
             self.capture = Some((shot.name, Instant::now()));
             ctx.request_repaint();
+        } else if self.zonal {
+            self.finished = true;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         } else if let Some(start) = self.orbit {
             let seconds = start.elapsed().as_secs_f64();
             if seconds >= 8.0 {

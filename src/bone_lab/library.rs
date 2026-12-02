@@ -6,6 +6,7 @@ pub(super) const LEVEL_COUNT: usize = 4;
 pub(super) const ADAPTIVE: u8 = 3;
 pub(super) const AFR: u8 = 4;
 pub(super) const AFR_V2: u8 = 5;
+pub(super) const AFR_V3: u8 = 6;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Kind {
@@ -114,6 +115,25 @@ struct ExperimentV2 {
 }
 
 #[derive(Deserialize)]
+pub(super) struct QuadDiagnostics {
+    pub zones: Vec<usize>,
+    pub conflicts: Vec<bool>,
+    pub remaining: Vec<bool>,
+    pub diffusion: Vec<bool>,
+    pub smoothness: Vec<f32>,
+    pub along: Vec<[usize; 2]>,
+    pub around: Vec<[usize; 2]>,
+}
+
+#[derive(Deserialize)]
+struct ExperimentV3 {
+    offset: [f32; 3],
+    levels: Vec<Stats>,
+    guides: ClosedGuides,
+    diagnostics: QuadDiagnostics,
+}
+
+#[derive(Deserialize)]
 struct Experiment {
     offset: [f32; 3],
     levels: Vec<Stats>,
@@ -135,6 +155,7 @@ pub(super) struct Template {
     pub stats: Stats,
     pub guides: Option<Guides>,
     pub closed_guides: Option<ClosedGuides>,
+    pub quad_diagnostics: Option<QuadDiagnostics>,
 }
 
 macro_rules! file {
@@ -273,6 +294,7 @@ fn decode(bytes: &[u8], kind: Kind, lod: u8, record: &Group) -> Template {
         stats,
         guides: None,
         closed_guides: None,
+        quad_diagnostics: None,
     }
 }
 
@@ -360,6 +382,35 @@ pub(super) fn templates() -> Vec<Template> {
         mesh.closed_guides = Some(experiment.guides);
         templates.push(mesh);
     }
+    let mut zonal: BTreeMap<String, ExperimentV3> =
+        serde_json::from_str(include_str!("../../assets/bone_lab_afr_v3/experiment.json"))
+            .expect("bundled AFR V3 experiment");
+    for (kind, bytes) in [
+        (
+            Kind::Humerus,
+            include_bytes!("../../assets/bone_lab_afr_v3/humerus-6.kafmesh").as_slice(),
+        ),
+        (
+            Kind::Rib,
+            include_bytes!("../../assets/bone_lab_afr_v3/rib-6.kafmesh").as_slice(),
+        ),
+    ] {
+        let experiment = zonal.remove(kind.id()).unwrap();
+        let reference = Group {
+            offset: experiment.offset,
+            landmarks: if kind == Kind::Humerus {
+                humerus_ref.landmarks.clone()
+            } else {
+                Vec::new()
+            },
+            levels: experiment.levels,
+        };
+        let mut mesh = decode(bytes, kind, AFR_V3, &reference);
+        assert_eq!(experiment.guides.resistance.len(), mesh.points.len());
+        mesh.closed_guides = Some(experiment.guides);
+        mesh.quad_diagnostics = Some(experiment.diagnostics);
+        templates.push(mesh);
+    }
     templates
 }
 
@@ -435,7 +486,7 @@ mod tests {
                 .filter(|t| t.kind == pilot.kind)
                 .map(|t| t.lod)
                 .collect();
-            assert_eq!(levels, [0, 1, 2, ADAPTIVE, AFR, AFR_V2]);
+            assert_eq!(levels, [0, 1, 2, ADAPTIVE, AFR, AFR_V2, AFR_V3]);
             let guides = pilot.guides.as_ref().unwrap();
             assert!(guides.curve.len() > 2);
             assert!(guides.sections.len() > 2);
@@ -495,6 +546,62 @@ mod tests {
                 .all(|&(balance, count)| count == 2 && balance == 0));
         }
         assert_eq!(count, 2);
+    }
+
+    #[test]
+    fn quad_flow_diagnostics_match_the_published_topology() {
+        let ts = templates();
+        let pilots: Vec<_> = ts.iter().filter(|t| t.lod == AFR_V3).collect();
+        assert_eq!(
+            pilots.iter().map(|t| t.kind).collect::<Vec<_>>(),
+            [Kind::Humerus, Kind::Rib]
+        );
+        for mesh in pilots {
+            let d = mesh.quad_diagnostics.as_ref().unwrap();
+            let count = mesh.quads.len() + mesh.stats.triangle_faces;
+            assert_eq!(d.zones.len(), count);
+            assert_eq!(d.conflicts.len(), count);
+            assert_eq!(d.remaining.len(), count);
+            assert_eq!(d.diffusion.len(), count);
+            assert_eq!(d.smoothness.len(), mesh.points.len());
+            assert!(d
+                .zones
+                .iter()
+                .all(|&zone| zone < super::super::drawing::ZONE_COLORS.len()));
+            let mut winding = BTreeMap::<[usize; 2], (i32, u32)>::new();
+            for &[a, b, c] in &mesh.triangles {
+                let [p, q, r] = [a, b, c].map(|i| mesh.points[i]);
+                assert!((q - p).cross(r - p).length_squared() > 4e-28);
+                for (u, v) in [(a, b), (b, c), (c, a)] {
+                    let edge = winding.entry([u.min(v), u.max(v)]).or_default();
+                    edge.0 += if u < v { 1 } else { -1 };
+                    edge.1 += 1;
+                }
+            }
+            assert!(winding
+                .values()
+                .all(|&(balance, count)| count == 2 && balance == 0));
+            let edges: BTreeSet<_> = mesh
+                .quads
+                .iter()
+                .map(|q| q.as_slice())
+                .chain(
+                    mesh.triangles[2 * mesh.quads.len()..]
+                        .iter()
+                        .map(|t| t.as_slice()),
+                )
+                .flat_map(|f| {
+                    f.iter()
+                        .copied()
+                        .zip(f.iter().copied().cycle().skip(1))
+                        .take(f.len())
+                })
+                .map(|(a, b)| [a.min(b), a.max(b)])
+                .collect();
+            for &[a, b] in d.along.iter().chain(&d.around) {
+                assert!(edges.contains(&[a.min(b), a.max(b)]));
+            }
+        }
     }
 
     #[test]
