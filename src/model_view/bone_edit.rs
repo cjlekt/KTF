@@ -1,4 +1,6 @@
-use std::{path::PathBuf, time::Instant};
+use std::path::PathBuf;
+#[cfg(test)]
+use std::time::Instant;
 
 use eframe::egui::{self, Color32, Pos2, Rect, Stroke};
 use glam::{Mat4, Quat, Vec2, Vec3};
@@ -7,6 +9,7 @@ use super::skeleton_display::{self, Overlay, Settings};
 
 mod gizmo;
 mod interaction;
+mod panel;
 
 use gizmo::Handle;
 
@@ -161,18 +164,18 @@ pub(super) struct Editor {
     mirror: bool,
     camera: Camera,
     status: String,
+    exit_dialog: bool,
     pub(super) active_mode: bool,
 }
 
 pub(super) enum Outcome {
     Stay,
     Exit,
-    Saved(Profiles),
+    Saved { profiles: Profiles, leave: bool },
 }
 
 impl Editor {
     pub(super) fn new(rig: &ImportedRig, body: &Surface) -> Result<Self, String> {
-        let start = Instant::now();
         let blades =
             Profile::read("KAF_SCAPULA_PROFILE", Profile::scapula).map_err(|e| e.to_string())?;
         let clavicles =
@@ -297,7 +300,7 @@ impl Editor {
             .ok_or("Файл модели не задан.")?;
         Ok(Self {
             surface,
-            display: Settings::default(),
+            display: Self::initial_display(),
             rest_joints,
             local_axes: false,
             bone_pivot: false,
@@ -335,12 +338,32 @@ impl Editor {
             picking_region: false,
             mirror: false,
             camera,
-            status: format!(
-                "Rest Pose · индекс {:.0} мс",
-                start.elapsed().as_secs_f64() * 1000.
-            ),
+            status: String::new(),
+            exit_dialog: false,
             active_mode: true,
         })
+    }
+
+    fn initial_display() -> Settings {
+        Settings {
+            ordinary: false,
+            polygonal: true,
+            in_front: true,
+            opacity: 0.6,
+            faces: true,
+            ..Settings::default()
+        }
+    }
+
+    pub(super) fn open(&mut self) {
+        self.active_mode = true;
+        self.exit_dialog = false;
+        // The main viewer's skeleton toggles must not hide editable supports.
+        self.display.polygonal = true;
+        self.display.edges = true;
+        self.display.in_front = true;
+        self.display.isolate = false;
+        self.display.opacity = self.display.opacity.min(0.75);
     }
 
     pub(super) fn upload(&self, renderer: &eframe::egui_wgpu::RenderState) {
@@ -409,10 +432,6 @@ impl Editor {
             self.restore(old);
         }
     }
-    pub(super) fn has_draft(&self) -> bool {
-        self.gesture.is_some() || self.dirty()
-    }
-
     fn dirty(&self) -> bool {
         !self.matches_snapshot(&self.saved)
     }
@@ -979,319 +998,6 @@ impl Editor {
         )
     }
 
-    fn panel(&mut self, ui: &mut egui::Ui, layout: &mut super::Layout) -> Outcome {
-        ui.heading("Bone Edit Mode");
-        ui.label("Нейтральная поза");
-        if ui
-            .add_enabled(
-                self.gesture.is_none() && !self.dirty(),
-                egui::Button::new("Выйти из редактирования"),
-            )
-            .clicked()
-        {
-            return Outcome::Exit;
-        }
-        ui.separator();
-        let mut chosen = self.active;
-        egui::ComboBox::from_id_salt("bone_part")
-            .selected_text(&self.parts[self.active].id)
-            .show_ui(ui, |ui| {
-                for (i, part) in self.parts.iter().enumerate() {
-                    ui.selectable_value(&mut chosen, i, &part.id);
-                }
-            });
-        if chosen != self.active && self.gesture.is_none() {
-            self.select_part(chosen);
-        }
-        ui.horizontal_wrapped(|ui| {
-            if ui
-                .selectable_label(self.element == Element::Bone, "Объекты")
-                .on_hover_text("Tab")
-                .clicked()
-            {
-                self.set_element(Element::Bone);
-            }
-            if ui
-                .selectable_label(self.element != Element::Bone, "Редактирование")
-                .on_hover_text("Tab")
-                .clicked()
-            {
-                self.set_element(self.edit_element);
-            }
-        });
-        if self.element != Element::Bone {
-            ui.horizontal_wrapped(|ui| {
-                for (mode, label) in [
-                    (Element::Vertex, "Вершины"),
-                    (Element::Edge, "Рёбра"),
-                    (Element::Face, "Грани"),
-                ] {
-                    if ui.selectable_label(self.element == mode, label).clicked() {
-                        self.set_element(mode);
-                    }
-                }
-            });
-        }
-        super::workspace::section(
-            ui,
-            &mut layout.editing_tools_open,
-            "Инструменты",
-            |ui| {
-                ui.horizontal_wrapped(|ui| {
-                    if ui
-                        .selectable_label(!self.show_gizmo, "Выбор")
-                        .on_hover_text("Q")
-                        .clicked()
-                    {
-                        self.show_gizmo = false;
-                    }
-                    for (tool, label) in [
-                        (Transform::Move, "G"),
-                        (Transform::Rotate, "R"),
-                        (Transform::Scale, "S"),
-                    ] {
-                        if ui
-                            .selectable_label(self.show_gizmo && self.tool == tool, label)
-                            .clicked()
-                        {
-                            self.tool = tool;
-                            self.show_gizmo = true;
-                        }
-                    }
-                });
-                ui.horizontal_wrapped(|ui| {
-                    ui.toggle_value(&mut self.local_axes, "Локальные оси");
-                    ui.toggle_value(&mut self.bone_pivot, "Центр опоры");
-                    ui.checkbox(&mut self.mirror, "Зеркало");
-                });
-                ui.horizontal_wrapped(|ui| {
-                    if ui.button("Рамка").on_hover_text("B").clicked() {
-                        self.box_select = true;
-                    }
-                    if ui.button("Всё").on_hover_text("A").clicked() {
-                        self.select_all(true);
-                    }
-                    if ui.button("Снять").clicked() {
-                        self.select_all(false);
-                    }
-                    if ui
-                        .add_enabled(self.element == Element::Bone, egui::Button::new("Копия"))
-                        .on_hover_text("Shift+D")
-                        .clicked()
-                    {
-                        self.duplicate_objects();
-                    }
-                });
-            },
-        );
-        super::workspace::section(
-            ui,
-            &mut layout.snap_open,
-            "Привязка к поверхности",
-            |ui| {
-                ui.separator();
-                ui.horizontal(|ui| {
-                    let (rect, icon) =
-                        ui.allocate_exact_size(egui::vec2(16.0, 17.0), egui::Sense::click());
-                    let center = rect.center();
-                    let color = if self.snap.enabled {
-                        skeleton_display::ACTIVE
-                    } else {
-                        ui.visuals().text_color()
-                    };
-                    // Draw the magnet in egui so the control is independent of emoji font coverage.
-                    ui.painter().add(egui::Shape::line(
-                        [
-                            (-5., -4.),
-                            (-5., 1.),
-                            (-3., 4.),
-                            (3., 4.),
-                            (5., 1.),
-                            (5., -4.),
-                        ]
-                        .map(|(x, y)| center + egui::vec2(x, y))
-                        .to_vec(),
-                        Stroke::new(2.2_f32, color),
-                    ));
-                    let button = ui.selectable_label(self.snap.enabled, "Surface Snap");
-                    if icon.union(button).on_hover_text("Shift+Tab").clicked() {
-                        self.snap.enabled = !self.snap.enabled;
-                    }
-                });
-                egui::ComboBox::from_id_salt("bone_projection")
-                    .selected_text(match self.snap.projection {
-                        Projection::Nearest => "Ближайшая поверхность",
-                        Projection::View => "По направлению камеры",
-                        Projection::Axis => "По выбранной оси",
-                    })
-                    .show_ui(ui, |ui| {
-                        ui.selectable_value(
-                            &mut self.snap.projection,
-                            Projection::Nearest,
-                            "Ближайшая поверхность",
-                        );
-                        ui.selectable_value(
-                            &mut self.snap.projection,
-                            Projection::View,
-                            "По направлению камеры",
-                        );
-                        ui.selectable_value(
-                            &mut self.snap.projection,
-                            Projection::Axis,
-                            "По выбранной оси",
-                        );
-                    });
-                if self.snap.projection == Projection::Axis {
-                    ui.horizontal(|ui| {
-                        for ax in Axis::ALL {
-                            ui.selectable_value(&mut self.snap.axis, ax, ax.label());
-                        }
-                    });
-                }
-                ui.add(egui::Slider::new(&mut self.snap.strength, 0. ..=1.).text("Сила"));
-                ui.add(egui::Slider::new(&mut self.snap.offset, -0.25 ..=0.25).text("Смещение"))
-            .on_hover_text("Со знаком вдоль нормали. Для открытой сетки знак не определяет внутреннюю область.");
-                ui.add(
-                    egui::Slider::new(&mut self.snap.distance, 0.01..=0.8).text("Макс. расстояние"),
-                );
-                ui.add(
-                    egui::Slider::new(&mut self.snap.radius, 0.10..=1.50).text("Радиус участка"),
-                );
-                ui.checkbox(&mut self.snap.align, "Выровнять по нормали");
-                ui.checkbox(&mut self.snap.preserve, "Сохранить форму")
-                    .on_hover_text("При выключении каждая вершина проецируется независимо");
-                ui.horizontal(|ui| {
-                    if ui
-                        .selectable_label(self.picking_region, "Выбрать участок")
-                        .clicked()
-                        && self.gesture.is_none()
-                    {
-                        self.picking_region = !self.picking_region;
-                        if self.picking_region {
-                            self.status = "Щёлкните по телу в нужной области.".into();
-                        }
-                    }
-                    if ui.button("Авто").clicked() {
-                        self.chosen_region = None;
-                        self.picking_region = false;
-                    }
-                });
-                if ui
-                    .add_enabled(
-                        self.gesture.is_none(),
-                        egui::Button::new("Проецировать выделение"),
-                    )
-                    .clicked()
-                {
-                    self.project_selection();
-                }
-            },
-        );
-        ui.separator();
-        if ui.button("Сбросить форму кости").clicked() {
-            self.reset_part();
-        }
-        ui.horizontal(|ui| {
-            if ui
-                .add_enabled(
-                    self.gesture.is_none() && !self.undo.is_empty(),
-                    egui::Button::new("Отменить"),
-                )
-                .clicked()
-            {
-                self.history(false);
-            }
-            if ui
-                .add_enabled(
-                    self.gesture.is_none() && !self.redo.is_empty(),
-                    egui::Button::new("Повторить"),
-                )
-                .clicked()
-            {
-                self.history(true);
-            }
-        });
-        if ui
-            .add_enabled(
-                self.gesture.is_none() && self.dirty(),
-                egui::Button::new("Сохранить профиль"),
-            )
-            .clicked()
-        {
-            match self.save() {
-                Ok(profiles) => return Outcome::Saved(profiles),
-                Err(error) => self.status = format!("Ошибка записи · {error}"),
-            }
-        }
-        if self.gesture.is_none() && self.dirty() && ui.button("Отбросить черновик").clicked()
-        {
-            self.restore(self.saved.clone());
-            self.undo.clear();
-            self.redo.clear();
-        }
-        ui.small("Нейтральная поза · правка анатомических опор");
-        ui.label(&self.status);
-        Outcome::Stay
-    }
-
-    pub(super) fn update(&mut self, ctx: &egui::Context, layout: &mut super::Layout) -> Outcome {
-        let mut outcome = Outcome::Stay;
-        if layout.tools {
-            let panel = egui::SidePanel::left("bone_edit")
-                .default_width(layout.width(ctx, false))
-                .min_width(170.0)
-                .max_width((ctx.screen_rect().width() * 0.33).max(170.0))
-                .resizable(self.gesture.is_none())
-                .show(ctx, |ui| {
-                    ui.set_min_width(ui.available_width());
-                    egui::ScrollArea::vertical().show(ui, |ui| {
-                        ui.add_enabled_ui(self.gesture.is_none(), |ui| {
-                            outcome = self.panel(ui, layout);
-                        });
-                    });
-                });
-            layout.left = panel.response.rect.width();
-        }
-        if layout.properties {
-            let panel = egui::SidePanel::right("bone_properties")
-                .default_width(layout.width(ctx, true))
-                .min_width(170.0)
-                .max_width((ctx.screen_rect().width() * 0.33).max(170.0))
-                .resizable(self.gesture.is_none())
-                .show(ctx, |ui| {
-                    ui.set_min_width(ui.available_width());
-                    egui::ScrollArea::vertical().show(ui, |ui| {
-                        self.display.panel(ui, &mut layout.skeleton_open);
-                        super::workspace::section(
-                            ui,
-                            &mut layout.selection_open,
-                            "Выбранная опора",
-                            |ui| {
-                                let part = &self.parts[self.active];
-                                ui.strong(&part.id);
-                                ui.label(format!(
-                                    "Вершины: {} · Квады: {}",
-                                    part.points.len(),
-                                    part.profile.quads.len()
-                                ));
-                                if self.element == Element::Bone {
-                                    ui.label(format!(
-                                        "Выбрано опор: {}",
-                                        self.objects.iter().filter(|&&s| s).count()
-                                    ));
-                                } else {
-                                    ui.label(format!("Выделено элементов: {}", self.marked.len()));
-                                }
-                            },
-                        );
-                    });
-                });
-            layout.right = panel.response.rect.width();
-        }
-        egui::CentralPanel::default().show(ctx, |ui| self.viewport(ui));
-        outcome
-    }
-
     fn pick(&mut self, rect: Rect, pointer: Pos2, add: bool) {
         if !self.display.polygonal {
             return;
@@ -1400,7 +1106,7 @@ impl Editor {
                 grid: false,
                 mask: false,
                 joint_weights: false,
-                clay: false,
+                clay: true,
                 topology: Default::default(),
                 relief: false,
                 normal_map: false,
@@ -1458,7 +1164,7 @@ impl Editor {
                 if display.faces {
                     for &ids in &part.bone.triangles {
                         let color = if ids.iter().all(|&id| self.is_selected(index, id)) {
-                            Color32::from_rgba_unmultiplied(240, 197, 50, 105)
+                            Color32::from_rgba_unmultiplied(89, 205, 190, 105)
                         } else {
                             Color32::from_rgba_unmultiplied(89, 205, 190, 58)
                         };
@@ -1480,7 +1186,7 @@ impl Editor {
                         );
                     }
                 }
-                if display.vertices {
+                if display.vertices || (self.element == Element::Vertex && index == self.active) {
                     for (i, &point) in part.points.iter().enumerate() {
                         let selected = self.is_selected(index, i);
                         overlay.point(
@@ -1550,6 +1256,13 @@ mod tests {
         };
         let original_bind = originals(&rig);
         let mut editor = Editor::new(&rig, &body).unwrap();
+        editor.display.polygonal = false;
+        editor.display.edges = false;
+        editor.display.isolate = true;
+        editor.display.in_front = false;
+        editor.open();
+        assert!(editor.display.polygonal && editor.display.edges && editor.display.in_front);
+        assert!(!editor.display.isolate && !editor.dirty());
         editor.path = output.join("fixture.ktf-bones.json");
         assert_eq!(editor.parts[0].bone.name, "clavicle.L");
         assert_eq!(editor.parts[0].profile.quads.len(), 6);

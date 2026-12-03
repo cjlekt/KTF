@@ -25,9 +25,6 @@ pub(super) struct Layout {
     pub right: f32,
     pub display: Settings,
     pub skeleton_open: bool,
-    pub editing_tools_open: bool,
-    pub snap_open: bool,
-    pub selection_open: bool,
 }
 
 impl Default for Layout {
@@ -40,9 +37,6 @@ impl Default for Layout {
             right: 288.0,
             display: Settings::default(),
             skeleton_open: true,
-            editing_tools_open: true,
-            snap_open: true,
-            selection_open: true,
         }
     }
 }

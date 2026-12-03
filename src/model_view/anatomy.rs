@@ -1343,7 +1343,9 @@ impl Viewer {
                                 );
                             });
                             if editor.doc.active.is_none() {
-                                edit = ui.small_button("Редактировать костные опоры").clicked();
+                                edit = ui.small_button("Открыть костные опоры")
+                                    .on_hover_text("Настройка формы ключиц и лопаток в исходной позе")
+                                    .clicked();
                             }
                         });
                 }

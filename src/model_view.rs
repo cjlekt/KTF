@@ -1717,8 +1717,7 @@ impl Viewer {
 
     fn persist_layout(&mut self, ctx: &egui::Context) {
         if self.audit_drives_core || self.skinning_audit && !self.bone_edit_startup { return; }
-        self.layout.display = self.bone_editor.as_ref().filter(|editor| editor.active_mode)
-            .map_or(self.skeleton, |editor| editor.display);
+        self.layout.display = self.skeleton;
         if self.layout != self.layout_saved && !ctx.input(|i| i.pointer.any_down()) {
             self.layout.store();
             self.layout_saved = self.layout;
@@ -1734,8 +1733,7 @@ impl Viewer {
             }
         }
         if let Some(editor) = &mut self.bone_editor {
-            editor.active_mode = true;
-            editor.display = self.skeleton;
+            editor.open();
             self.layout.active = Workspace::Skeleton;
             editor.upload(&self.renderer);
         }
@@ -1744,7 +1742,6 @@ impl Viewer {
     fn leave_bone_edit(&mut self, ctx: &egui::Context) {
         if let Some(editor) = &mut self.bone_editor {
             editor.active_mode = false;
-            self.skeleton = editor.display;
         }
         if self.bone_edit_startup {
             self.skinning_audit = false;
@@ -1780,31 +1777,31 @@ impl eframe::App for Viewer {
             self.skeleton = self.layout.display;
             if self.layout.active == Workspace::Skeleton { self.enter_bone_edit(); }
         }
-        if (self.anatomy.is_none() && !self.skinning_audit) || keyboard_editor {
-            let locked = self.bone_editor.as_ref().is_some_and(|editor| editor.active_mode && editor.has_draft())
-                || self.model.as_ref().is_some_and(|model| model.paint.stroke.is_some());
+        if self.anatomy.is_none() && !self.skinning_audit && !keyboard_editor {
+            let locked = self.model.as_ref().is_some_and(|model| model.paint.stroke.is_some());
             let wanted = self.layout.bar(ctx, self.model.is_some(), locked);
             if wanted != self.layout.active {
-                if self.bone_editor.as_ref().is_some_and(|editor| editor.active_mode) {
-                    self.leave_bone_edit(ctx);
-                }
                 self.layout.active = wanted;
                 if wanted == Workspace::Skeleton { self.enter_bone_edit(); }
             }
         }
         if let Some(editor) = self.bone_editor.as_mut().filter(|e| e.active_mode) {
-            match editor.update(ctx, &mut self.layout) {
+            match editor.update(ctx, &mut self.layout, self.anatomy.is_some()) {
                 bone_edit::Outcome::Stay => {}
                 bone_edit::Outcome::Exit => {
                     self.leave_bone_edit(ctx);
                     self.layout.active = Workspace::Model;
                 }
-                bone_edit::Outcome::Saved(profiles) => {
+                bone_edit::Outcome::Saved { profiles, leave } => {
                     if let Some(model) = &mut self.model {
                         model.rig.bone_profiles = profiles;
                         self.bone_profiles_pending = true;
                     }
                     self.mark_anatomy_dirty();
+                    if leave {
+                        self.leave_bone_edit(ctx);
+                        self.layout.active = Workspace::Model;
+                    }
                 }
             }
             self.persist_layout(ctx);

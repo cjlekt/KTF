@@ -280,6 +280,10 @@ impl Editor {
             return;
         }
         let (rect, view) = ui.allocate_exact_size(size, egui::Sense::click_and_drag());
+        if self.exit_dialog {
+            self.draw(ui, rect);
+            return;
+        }
         let delta = ctx.input(|i| i.pointer.delta());
         let modifiers = ctx.input(|i| i.modifiers);
         let pointer = ctx.pointer_latest_pos();
