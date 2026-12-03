@@ -50,7 +50,7 @@ pub(super) enum Action {
 pub(super) struct Canvas {
     pub focused: Option<NodeId>,
     output: Option<NodeId>,
-    dragging_wire: bool,
+    wire_press: Option<(NodeId, Pos2)>,
     pan: Vec2,
     zoom: f32,
     drag_node: Option<NodeId>,
@@ -62,7 +62,7 @@ impl Default for Canvas {
         Self {
             focused: None,
             output: None,
-            dragging_wire: false,
+            wire_press: None,
             pan: Vec2::ZERO,
             zoom: 0.84,
             drag_node: None,
@@ -100,7 +100,7 @@ impl Canvas {
         }
         if self.output.is_some_and(|id| !visible.contains(&id)) {
             self.output = None;
-            self.dragging_wire = false;
+            self.wire_press = None;
         }
         let pointer = ui.input(|i| i.pointer.hover_pos());
         if let Some(pointer) = pointer.filter(|p| rect.contains(*p)) {
@@ -113,14 +113,13 @@ impl Canvas {
             }
         }
         if background.dragged_by(egui::PointerButton::Middle)
-            || background.dragged_by(egui::PointerButton::Primary)
+            || (self.wire_press.is_none() && background.dragged_by(egui::PointerButton::Primary))
         {
             self.pan += background.drag_delta();
         }
         if background.clicked() {
             self.focused = None;
             self.output = None;
-            self.dragging_wire = false;
             self.message.clear();
         }
         let painter = ui.painter().with_clip_rect(rect);
@@ -169,8 +168,55 @@ impl Canvas {
             Rect::from_center_size(point, Vec2::splat((17. * self.zoom).clamp(10., 15.)))
                 .intersect(rect)
         };
-        let wire_released = self.dragging_wire
-            && ui.input(|input| input.pointer.button_released(egui::PointerButton::Primary));
+        let mut items: Vec<_> = cards.iter().collect();
+        items.sort_by_key(|(&id, _)| Some(id) == self.focused);
+        let port_at = |pos, index| {
+            if !ui.is_enabled() || ui.ctx().layer_id_at(pos) != Some(ui.layer_id()) {
+                return None;
+            }
+            items.iter().rev().find_map(|&(&id, &card)| {
+                (graph.nodes[&id].data.kind().ports()[index]
+                    && port_rect(ports(card)[index]).contains(pos))
+                .then_some(id)
+            })
+        };
+        // A short native drag can deliver down, motion and up together in one frame.
+        // Use the event coordinates, including the release position under pointer capture.
+        let mut connect = None;
+        let pointer_events = ui.input(|input| {
+            input
+                .events
+                .iter()
+                .filter(|event| {
+                    matches!(
+                        event,
+                        egui::Event::PointerButton { .. } | egui::Event::PointerGone
+                    )
+                })
+                .cloned()
+                .collect::<Vec<_>>()
+        });
+        for event in pointer_events {
+            if let egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                ..
+            } = event
+            {
+                if pressed {
+                    self.wire_press = port_at(pos, 1).map(|id| (id, pos));
+                } else if let Some((from, start)) = self.wire_press.take() {
+                    if start.distance(pos) >= 6. {
+                        connect = port_at(pos, 0).map(|to| Link { from, to });
+                        self.output = None;
+                        self.message.clear();
+                    }
+                }
+            } else if matches!(event, egui::Event::PointerGone) {
+                self.wire_press = None;
+            }
+        }
         let line = |a: Pos2, b: Pos2, color: Color32| {
             let dx = ((b.x - a.x).abs() * 0.52).max(28.);
             painter.add(egui::epaint::CubicBezierShape::from_points_stroke(
@@ -189,14 +235,12 @@ impl Canvas {
                 );
             }
         }
-        if let Some((from, cursor)) = self.output.and_then(|id| cards.get(&id)).zip(pointer) {
+        let active_output = self.wire_press.map(|(id, _)| id).or(self.output);
+        if let Some((from, cursor)) = active_output.and_then(|id| cards.get(&id)).zip(pointer) {
             line(ports(*from)[1], cursor, Color32::LIGHT_BLUE);
         }
         let mut delete = None;
         let mut remove_links = Vec::new();
-        let mut connect = None;
-        let mut items: Vec<_> = cards.iter().collect();
-        items.sort_by_key(|(&id, _)| Some(id) == self.focused);
         for (&id, &card) in items {
             if !card.expand(9.).intersects(rect) {
                 continue;
@@ -383,14 +427,13 @@ impl Canvas {
                 let under_pointer =
                     pointer.is_some_and(|pointer| port_rect(point).contains(pointer));
                 let lit = hit.hovered()
-                    || (i == 1 && self.output == Some(id))
-                    || (i == 0 && self.dragging_wire && under_pointer);
+                    || (i == 1 && active_output == Some(id))
+                    || (i == 0 && self.wire_press.is_some() && under_pointer);
                 painter.circle_filled(point, if lit { 5.6 } else { 4.3 }, accent);
-                if i == 1 && (hit.clicked() || hit.drag_started_by(egui::PointerButton::Primary)) {
+                if i == 1 && hit.clicked() {
                     self.output = Some(id);
-                    self.dragging_wire = hit.drag_started_by(egui::PointerButton::Primary);
                     self.message = "Выберите вход другой ноды".into();
-                } else if i == 0 && (hit.clicked() || (wire_released && under_pointer)) {
+                } else if i == 0 && hit.clicked() && connect.is_none() {
                     connect = self.output.map(|from| Link { from, to: id });
                 }
                 hit.on_hover_text(if i == 1 {
@@ -405,9 +448,8 @@ impl Canvas {
                 });
             }
         }
-        if wire_released || connect.is_some() {
+        if connect.is_some() {
             self.output = None;
-            self.dragging_wire = false;
             self.message.clear();
         }
         if let Some(link) = connect {
@@ -624,6 +666,11 @@ mod tests {
 
     #[test]
     fn anatomy_canvas_drags_a_wire_from_bone_to_condition() {
+        drag_wire(false);
+        drag_wire(true);
+    }
+
+    fn drag_wire(batched: bool) {
         let context = egui::Context::default();
         let mut canvas = Canvas::default();
         let mut graph = Graph::default();
@@ -669,9 +716,17 @@ mod tests {
         };
         frame(vec![]);
         frame(vec![egui::Event::PointerMoved(from)]);
-        frame(vec![click(from, true)]);
-        frame(vec![egui::Event::PointerMoved(to)]);
-        frame(vec![click(to, false)]);
+        if batched {
+            frame(vec![
+                click(from, true),
+                egui::Event::PointerMoved(to),
+                click(to, false),
+            ]);
+        } else {
+            frame(vec![click(from, true)]);
+            frame(vec![egui::Event::PointerMoved(to)]);
+            frame(vec![click(to, false)]);
+        }
         assert!(graph.links.contains(&Link {
             from: bone,
             to: condition
