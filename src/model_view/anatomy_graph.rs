@@ -693,6 +693,48 @@ mod tests {
     use super::*;
 
     #[test]
+    fn anatomy_canvas_fits_visible_cards_without_moving_them() {
+        let context = egui::Context::default();
+        let mut canvas = Canvas::default();
+        let mut graph = Graph::default();
+        let first = graph.bone(3, [300., -100.]);
+        let last = graph.add(
+            Data::Pose {
+                poses: Default::default(),
+            },
+            &[3],
+            [810., 235.],
+        );
+        let visible = graph.visible(&[3]);
+        let labels = BTreeMap::from([(3, "Кость".into())]);
+        let view = Rect::from_min_size(Pos2::ZERO, Vec2::new(340., 300.));
+        canvas.fit_visible();
+        let _ = context.run(
+            egui::RawInput {
+                screen_rect: Some(view),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::NONE)
+                    .show(ctx, |ui| {
+                        assert!(!canvas.show(ui, &mut graph, &visible, &labels, None).0);
+                    });
+            },
+        );
+        assert_eq!(graph.nodes[&first].xy, [300., -100.]);
+        assert_eq!(graph.nodes[&last].xy, [810., 235.]);
+        for id in visible {
+            let node = &graph.nodes[&id];
+            let drawn = Rect::from_min_size(
+                view.min + canvas.pan + Vec2::splat(18.) + Vec2::from(node.xy) * canvas.zoom,
+                card_size(node) * canvas.zoom,
+            );
+            assert!(view.shrink(8.).contains_rect(drawn));
+        }
+    }
+
+    #[test]
     fn anatomy_canvas_drags_a_wire_from_bone_to_condition() {
         drag_wire(false);
         drag_wire(true);
