@@ -14,8 +14,12 @@ use super::{
 };
 #[path = "anatomy_scene.rs"]
 mod scene;
+#[path = "anatomy_symmetry.rs"]
+mod symmetry;
+use symmetry::{MirrorPoint, SurfaceSymmetry};
 
 type Bind = BTreeMap<BoneId, ([Vec3; 2], Joints)>;
+const MIRROR_UNAVAILABLE: &str = "На противоположной стороне не найден соответствующий участок сетки.";
 
 #[derive(Clone, Copy, PartialEq)]
 enum SceneTool {
@@ -71,6 +75,8 @@ pub(super) struct Editor {
     drag: Option<(BoneId, usize, egui::Vec2)>,
     selected_surface_point: Option<usize>,
     dragging_surface_point: bool,
+    surface_point_symmetry: bool,
+    surface_symmetry_cache: Option<SurfaceSymmetry>,
     pose_pending: bool,
     closing: bool,
     close_confirmed: bool,
@@ -124,6 +130,8 @@ impl Editor {
             drag: None,
             selected_surface_point: None,
             dragging_surface_point: false,
+            surface_point_symmetry: false,
+            surface_symmetry_cache: None,
             pose_pending: false,
             closing: false,
             close_confirmed: false,
@@ -1548,8 +1556,59 @@ impl Editor {
 
     fn delete_surface_point(&mut self) {
         if let Some(index) = self.selected_surface_point.take() {
-            self.doc.surface_points.remove(index);
+            self.doc.remove_surface_point(index);
             self.dragging_surface_point = false;
+            self.mark_dirty();
+        }
+    }
+
+    fn toggle_surface_point_symmetry(&mut self) {
+        self.surface_point_symmetry = !self.surface_point_symmetry;
+        if self.status == MIRROR_UNAVAILABLE {
+            self.status.clear();
+        }
+    }
+
+    fn mirror_surface_point(&mut self, model: &Model, point: SurfacePoint) -> Option<MirrorPoint> {
+        let mirror = self.surface_symmetry_cache
+            .get_or_insert_with(|| SurfaceSymmetry::new(model))
+            .mirror(point);
+        if mirror.is_none() {
+            self.status = MIRROR_UNAVAILABLE.into();
+        } else if self.status == MIRROR_UNAVAILABLE {
+            self.status.clear();
+        }
+        mirror
+    }
+
+    fn insert_surface_point(&mut self, model: &Model, point: SurfacePoint) {
+        let mirror = if self.surface_point_symmetry {
+            match self.mirror_surface_point(model, point) {
+                Some(MirrorPoint::Partner(other)) => Some(other),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        self.selected_surface_point = Some(self.doc.add_surface_point(point, mirror));
+        self.mark_dirty();
+    }
+
+    fn move_surface_point(&mut self, model: &Model, index: usize, point: SurfacePoint) {
+        let mut changed = self.doc.surface_points[index] != point;
+        if self.surface_point_symmetry {
+            if let Some(partner) = self.doc.surface_point_partner(index) {
+                let mirror = match self.mirror_surface_point(model, point) {
+                    Some(MirrorPoint::Partner(other)) => other,
+                    Some(MirrorPoint::Center) => point,
+                    None => return,
+                };
+                changed |= self.doc.surface_points[partner] != mirror;
+                self.doc.surface_points[partner] = mirror;
+            }
+        }
+        self.doc.surface_points[index] = point;
+        if changed {
             self.mark_dirty();
         }
     }
@@ -1562,7 +1621,7 @@ impl Editor {
         camera: &crate::camera::Camera,
         depth: &crate::surface_snap::Index,
     ) {
-        scene::surface_points(ui, response, self, &model.mesh, camera, depth);
+        scene::surface_points(ui, response, self, model, camera, depth);
     }
 }
 
@@ -1662,8 +1721,8 @@ pub(super) fn scene_hud(
     scene::hud(ui, rect, camera, editor, model, tool);
 }
 
-pub(super) fn scene_excludes_pointer(rect: Rect, pointer: egui::Pos2) -> bool {
-    scene::over_dock(rect, pointer)
+pub(super) fn scene_excludes_pointer(rect: Rect, pointer: egui::Pos2, surface_points: bool) -> bool {
+    scene::over_dock(rect, pointer, surface_points)
 }
 
 pub(super) fn backdrop(ui: &egui::Ui, rect: Rect, camera: &crate::camera::Camera, y: f32) {

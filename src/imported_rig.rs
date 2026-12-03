@@ -1725,6 +1725,20 @@ impl ImportedRig {
         (point - self.center) / self.world_units_per_ktf_unit
     }
 
+    pub(crate) fn rest_symmetry_plane(&self) -> (Vec3, Vec3) {
+        use JointRole::{LeftThigh, LeftUpperArm, RightThigh, RightUpperArm};
+        let map = self.retarget();
+        let joint = |role: JointRole| map.joints[role as usize].map(|id| map.rest_points[id]);
+        let midpoint = |left, right| joint(left).zip(joint(right)).map(|(a, b)| (a + b) * 0.5);
+        let hips = midpoint(LeftThigh, RightThigh);
+        let shoulders = midpoint(LeftUpperArm, RightUpperArm);
+        match (hips, shoulders) {
+            (Some(a), Some(b)) => (self.normalize_point((a + b) * 0.5), map.basis * Vec3::X),
+            (Some(p), None) | (None, Some(p)) => (self.normalize_point(p), map.basis * Vec3::X),
+            (None, None) => (Vec3::ZERO, Vec3::X),
+        }
+    }
+
     pub fn bones(&self) -> impl Iterator<Item = [Vec3; 2]> + '_ {
         self.joint_ids
             .iter()

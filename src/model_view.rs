@@ -2174,7 +2174,7 @@ impl eframe::App for Viewer {
             let overlay = skeleton_display::Overlay::new(ui, rect, &self.camera, depth.filter(|_| skeleton_depth));
             if let Some(editor) = &mut self.anatomy {
                 let over_dock = response.interact_pointer_pos().is_some_and(|pointer|
-                    anatomy::scene_excludes_pointer(rect, pointer));
+                    anatomy::scene_excludes_pointer(rect, pointer, editor.surface_points_active()));
                 if anatomy::overlay(editor, model, &overlay, &response, display, &self.geometric_bones,
                     tool == TouchTool::Camera && !over_dock && !editor.surface_points_active()) {
                     ctx.request_repaint();

@@ -151,25 +151,53 @@ impl Index {
     // KTF-DESIGN: this index uses the displayed triangles, including face centers,
     // with no patch adjacency. Refit only when the viewer publishes new positions.
     pub(crate) fn for_display(mesh: &crate::body_mesh::BodyMesh) -> Self {
-        let faces: Vec<_> = mesh
-            .indices
-            .chunks_exact(3)
-            .map(|indices| Self::display_face(mesh, indices))
+        Self::from_display_faces(
+            mesh.indices
+                .chunks_exact(3)
+                .map(|indices| Self::display_face(mesh, indices)),
+            false,
+        )
+    }
+
+    pub(crate) fn for_rest_display(surface: &Surface) -> Self {
+        // Match BodyMesh's edge-and-centroid triangle order without allocating render vertices.
+        let faces = surface.faces().flat_map(|face| {
+            let center = face.iter().map(|&id| surface.rest[id]).sum::<Vec3>() / face.len() as f32;
+            face.iter().zip(face.iter().cycle().skip(1)).map(move |(&a, &b)| {
+                Self::display_face_from_points([surface.rest[a], surface.rest[b], center])
+            })
+        });
+        Self::from_display_faces(faces, true)
+    }
+
+    fn from_display_faces(faces: impl Iterator<Item = Face>, rest: bool) -> Self {
+        let faces: Vec<_> = faces.collect();
+        let order: Vec<_> = (0..faces.len())
+            .filter(|&i| !rest || faces[i].normal != Vec3::ZERO)
             .collect();
         let mut index = Self {
-            order: (0..faces.len()).collect(),
+            order,
             faces,
             links: Vec::new(),
             nodes: Vec::new(),
         };
-        if !index.faces.is_empty() {
-            index.build(0..index.faces.len());
+        if !index.order.is_empty() {
+            index.build(0..index.order.len());
         }
         index
     }
 
+    pub(crate) fn triangle(&self, id: usize) -> Option<[Vec3; 3]> {
+        self.faces.get(id).map(|face| face.points)
+    }
+
     fn display_face(mesh: &crate::body_mesh::BodyMesh, indices: &[u32]) -> Face {
-        let points = [0, 1, 2].map(|i| Vec3::from(mesh.vertices[indices[i] as usize].position));
+        Self::display_face_from_points(
+            [0, 1, 2].map(|i| Vec3::from(mesh.vertices[indices[i] as usize].position)),
+        )
+    }
+
+    fn display_face_from_points(points: [Vec3; 3]) -> Face {
         let [a, b, c] = points;
         Face {
             points,

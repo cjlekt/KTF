@@ -2,9 +2,7 @@ use eframe::egui::{self, Color32, Painter, Pos2, Rect, Response, Stroke, Vec2};
 use glam::Vec3;
 
 use super::{skeleton_display, BoneId, Editor, Model, SceneTool, SurfacePoint, TouchTool};
-use crate::{
-    body_mesh::BodyMesh, camera::Camera, render::TopologyDisplay, surface_snap::Index,
-};
+use crate::{camera::Camera, render::TopologyDisplay, surface_snap::Index};
 
 pub(super) fn active_axes(model: &Model, tool: SceneTool, bone: BoneId) -> [Vec3; 4] {
     if tool == SceneTool::Translate {
@@ -14,16 +12,20 @@ pub(super) fn active_axes(model: &Model, tool: SceneTool, bone: BoneId) -> [Vec3
     }
 }
 
-fn docks(rect: Rect) -> [Rect; 2] {
+fn docks(rect: Rect, surface_points: bool) -> [Rect; 2] {
     let shading = egui::vec2(98., 34.);
+    let tools_width = if surface_points { 225. } else { 128. };
     [
-        Rect::from_min_size(rect.left_top() + Vec2::splat(11.), egui::vec2(128., 34.)),
+        Rect::from_min_size(
+            rect.left_top() + Vec2::splat(11.),
+            egui::vec2(tools_width, 34.),
+        ),
         Rect::from_min_size(rect.right_bottom() - Vec2::splat(11.) - shading, shading),
     ]
 }
 
-pub(super) fn over_dock(rect: Rect, pointer: Pos2) -> bool {
-    docks(rect).iter().any(|dock| dock.contains(pointer))
+pub(super) fn over_dock(rect: Rect, pointer: Pos2, surface_points: bool) -> bool {
+    docks(rect, surface_points).iter().any(|dock| dock.contains(pointer))
 }
 
 fn button(
@@ -75,7 +77,7 @@ pub(super) fn hud(
     if let Some(id) = active {
         draw_gizmo(ui.painter(), editor, model, camera, rect, id);
     }
-    let [tools, shading] = docks(rect);
+    let [tools, shading] = docks(rect, editor.surface_points_active());
     for dock in [tools, shading] {
         ui.painter().rect(
             dock,
@@ -158,6 +160,21 @@ pub(super) fn hud(
             ui.ctx().request_repaint();
         }
     }
+    if tool == SceneTool::SurfacePoints {
+        let bounds = Rect::from_min_size(tools.min + egui::vec2(126., 4.), egui::vec2(95., 26.));
+        let response = ui
+            .put(
+                bounds,
+                egui::Button::new("Симметрия").selected(editor.surface_point_symmetry),
+            )
+            .on_hover_text(
+                "Ставит и перемещает пары относительно средней плоскости модели в исходной позе.",
+            );
+        if response.clicked() {
+            editor.toggle_surface_point_symmetry();
+            ui.ctx().request_repaint();
+        }
+    }
     for (i, (mode, label)) in [
         (TopologyDisplay::Surface, "Поверхность"),
         (TopologyDisplay::Edges, "Поверхность с рёбрами топологии"),
@@ -213,13 +230,7 @@ fn diamond(center: Pos2, radius: f32) -> Vec<Pos2> {
     .to_vec()
 }
 
-fn triangle(mesh: &BodyMesh, index: usize) -> Option<[Vec3; 3]> {
-    let indices = mesh.indices.chunks_exact(3).nth(index)?;
-    Some([0, 1, 2].map(|i| Vec3::from(mesh.vertices[indices[i] as usize].position)))
-}
-
 fn surface_point_at(
-    mesh: &BodyMesh,
     depth: &Index,
     camera: &Camera,
     rect: Rect,
@@ -228,7 +239,7 @@ fn surface_point_at(
     let uv = (cursor - rect.min) / rect.size();
     let (origin, ray) = camera.picking_ray(glam::Vec2::new(uv.x, uv.y), rect.aspect_ratio());
     let hit = depth.ray(origin, ray, 50.0, None)?;
-    let [a, b, c] = triangle(mesh, hit.face)?;
+    let [a, b, c] = depth.triangle(hit.face)?;
     let (_, weights) = crate::physics::ray_triangle(origin - ray * 1e-6, ray, a, b, c)?;
     Some(SurfacePoint {
         triangle: hit.face,
@@ -240,7 +251,7 @@ pub(super) fn surface_points(
     ui: &egui::Ui,
     response: &Response,
     editor: &mut Editor,
-    mesh: &BodyMesh,
+    model: &Model,
     camera: &Camera,
     depth: &Index,
 ) {
@@ -249,14 +260,13 @@ pub(super) fn surface_points(
     let project = |point: SurfacePoint| {
         // KTF-DESIGN: the same render triangle is sampled after each mesh update.
         // The stored weights never depend on the pose or the camera.
-        let [a, b, c] = triangle(mesh, point.triangle)?;
-        let [u, v, w] = point.barycentric;
-        view.pick_point(a * u + b * v + c * w)
+        let triangle = depth.triangle(point.triangle)?;
+        view.pick_point(point.position(triangle))
             .filter(|&p| rect.contains(p))
     };
     if editor.surface_points_active() {
         let primary = egui::PointerButton::Primary;
-        let in_scene = |p| rect.contains(p) && !over_dock(rect, p);
+        let in_scene = |p| rect.contains(p) && !over_dock(rect, p, true);
         let cursor = response.interact_pointer_pos().filter(|&p| in_scene(p));
         let nearest = |p: Pos2| {
             editor
@@ -279,10 +289,8 @@ pub(super) fn surface_points(
             if let Some(cursor) = cursor {
                 editor.selected_surface_point = nearest(cursor);
                 if editor.selected_surface_point.is_none() {
-                    if let Some(point) = surface_point_at(mesh, depth, camera, rect, cursor) {
-                        editor.selected_surface_point = Some(editor.doc.surface_points.len());
-                        editor.doc.surface_points.push(point);
-                        editor.mark_dirty();
+                    if let Some(point) = surface_point_at(depth, camera, rect, cursor) {
+                        editor.insert_surface_point(model, point);
                     }
                 }
                 ui.ctx().request_repaint();
@@ -292,12 +300,9 @@ pub(super) fn surface_points(
             && (response.dragged_by(primary) || response.drag_stopped_by(primary))
         {
             if let Some((index, point)) = editor.selected_surface_point.zip(
-                cursor.and_then(|p| surface_point_at(mesh, depth, camera, rect, p)),
+                cursor.and_then(|p| surface_point_at(depth, camera, rect, p)),
             ) {
-                if editor.doc.surface_points[index] != point {
-                    editor.doc.surface_points[index] = point;
-                    editor.mark_dirty();
-                }
+                editor.move_surface_point(model, index, point);
             }
         }
         if !ui.input(|i| i.pointer.primary_down() && i.focused) {
@@ -313,12 +318,17 @@ pub(super) fn surface_points(
     }
 
     let painter = ui.painter().with_clip_rect(rect);
+    let selected = editor.selected_surface_point.filter(|_| editor.surface_points_active());
+    let partner = selected.and_then(|id| editor.doc.surface_point_partner(id));
     for (index, point) in editor.doc.surface_points.iter().copied().enumerate() {
+        if partner == Some(index) && selected.is_some_and(|id| editor.doc.surface_points[id] == point) {
+            continue;
+        }
         if let Some(center) = project(point) {
-            let selected =
-                editor.surface_points_active() && editor.selected_surface_point == Some(index);
-            let (radius, color) = if selected {
+            let (radius, color) = if selected == Some(index) {
                 (7., Color32::from_rgb(255, 202, 105))
+            } else if partner == Some(index) {
+                (6., Color32::from_rgb(255, 224, 174))
             } else {
                 (5., Color32::from_rgb(105, 212, 236))
             };
@@ -447,7 +457,7 @@ pub(super) fn pick_gizmo(
     id: BoneId,
     pointer: Pos2,
 ) -> Option<(usize, Vec2)> {
-    if over_dock(rect, pointer) {
+    if over_dock(rect, pointer, editor.surface_points_active()) {
         return None;
     }
     marks(editor, model, camera, rect, id)
