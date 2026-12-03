@@ -1175,10 +1175,10 @@ impl Viewer {
                     .on_hover_text("Добавить ноду");
                     if ui
                         .button("К нодам")
-                        .on_hover_text("Вернуть выбранные ноды в область просмотра")
+                        .on_hover_text("Уместить видимые ноды в панели")
                         .clicked()
                     {
-                        editor.fit_graph();
+                        editor.graph.fit_visible();
                     }
                     if ui
                         .button(if editor.expanded {

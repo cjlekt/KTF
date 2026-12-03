@@ -4,27 +4,25 @@
 
 ## Запуск в Windows
 
-В PowerShell:
+Двойной щелчок по `D:\KTF\Запустить KTF.bat` открывает текущую проверенную сборку анатомического редактора. BAT читает `ktf-active-editor.json` рядом с собой и проверяет SHA-256 EXE.
+
+Чтобы собрать редактор из рабочего дерева с нужной версией исходников:
 
 ```powershell
-Set-Location D:\KTF
+Set-Location D:\KTF\work\ipc-contact
+powershell -NoProfile -ExecutionPolicy Bypass -File .\ktf.ps1 build
+```
+
+После сборки скрипт запускает проверку собранного редактора на модели с ригом, сохраняет EXE в каталог по его хешу и атомарно обновляет указатель запуска в основном рабочем дереве. В указателе записывается короткий HEAD рабочего дерева и SHA-256 фактического файла. При ошибке сборки или проверки BAT продолжает открывать предыдущую проверенную версию. Для проверки на другой модели укажите `-VerificationModel ПУТЬ` после `build`.
+
+Для тестов и прямого запуска из исходников:
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File .\ktf.ps1 test
 powershell -NoProfile -ExecutionPolicy Bypass -File .\ktf.ps1 run
 ```
 
-После сборки приложение можно запускать напрямую:
-
-```powershell
-& 'D:\KTF\work\target\release\ktf.exe'
-```
-
-Сборка и автоматические тесты:
-
-```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File .\ktf.ps1 build
-powershell -NoProfile -ExecutionPolicy Bypass -File .\ktf.ps1 test
-```
-
-Скрипт использует локальную копию Rust из `work\rust`. Кэш Cargo, временные файлы и результаты сборки тоже находятся в `work`. Для пересборки требуется установленный MSVC-линкер и Windows SDK. Для запуска готового приложения нужен графический драйвер с поддержкой одного из бэкендов wgpu.
+Только `ktf.ps1 build` обновляет активный редактор. Bone Lab, тесты, бенчмарки и прямые команды Cargo сохраняют собственный порядок работы. Скрипт использует локальную копию Rust, кэш Cargo и каталог сборки из `work` основного рабочего дерева. Для пересборки требуется MSVC-линкер и Windows SDK, а для запуска приложения требуется графический драйвер с поддержкой wgpu.
 
 ## Импорт модели с ригом
 

@@ -5,7 +5,7 @@ use eframe::egui::{
 };
 
 use super::anatomy_project::{
-    Activation, BoneId, Data, Graph, Interpolation, Kind, Link, Motion, NodeId, Unit,
+    Activation, BoneId, Data, Graph, Interpolation, Kind, Link, Motion, Node, NodeId, Unit,
 };
 
 impl Kind {
@@ -53,6 +53,7 @@ pub(super) struct Canvas {
     wire_press: Option<(NodeId, Pos2)>,
     pan: Vec2,
     zoom: f32,
+    fit_pending: bool,
     drag_node: Option<NodeId>,
     pub message: String,
 }
@@ -65,6 +66,7 @@ impl Default for Canvas {
             wire_press: None,
             pan: Vec2::ZERO,
             zoom: 0.84,
+            fit_pending: false,
             drag_node: None,
             message: String::new(),
         }
@@ -72,6 +74,10 @@ impl Default for Canvas {
 }
 
 impl Canvas {
+    pub fn fit_visible(&mut self) {
+        self.fit_pending = true;
+    }
+
     pub fn reset_view(&mut self, graph: &Graph, visible: &BTreeSet<NodeId>) {
         let offset = visible
             .iter()
@@ -93,6 +99,24 @@ impl Canvas {
             ui.available_size().max(Vec2::new(1., 40.)),
             Sense::click_and_drag(),
         );
+        if std::mem::take(&mut self.fit_pending) {
+            let bounds = visible
+                .iter()
+                .map(|id| {
+                    let node = &graph.nodes[id];
+                    Rect::from_min_size(Pos2::from(node.xy), card_size(node))
+                })
+                .reduce(|a, b| a.union(b));
+            if let Some(bounds) = bounds {
+                let size = (rect.size() - Vec2::splat(36.)).max(Vec2::splat(1.));
+                self.zoom = (size.x / bounds.width())
+                    .min(size.y / bounds.height())
+                    .clamp(0.25, 1.);
+                self.pan = (rect.size() - bounds.size() * self.zoom) * 0.5
+                    - bounds.min.to_vec2() * self.zoom
+                    - Vec2::splat(18.);
+            }
+        }
         let mut changed = false;
         let mut action = None;
         if self.focused.is_some_and(|id| !visible.contains(&id)) {
@@ -106,7 +130,7 @@ impl Canvas {
         if let Some(pointer) = pointer.filter(|p| rect.contains(*p)) {
             let scroll = ui.input(|i| i.smooth_scroll_delta.y);
             if scroll != 0. {
-                let zoom = (self.zoom * (scroll * 0.004).exp()).clamp(0.52, 1.65);
+                let zoom = (self.zoom * (scroll * 0.004).exp()).clamp(0.25, 1.65);
                 self.pan =
                     pointer - rect.min - (pointer - rect.min - self.pan) * (zoom / self.zoom);
                 self.zoom = zoom;
@@ -148,16 +172,9 @@ impl Canvas {
         }
         let card = |id: NodeId| {
             let node = &graph.nodes[&id];
-            let height = if node.collapsed {
-                30.
-            } else if node.data.kind() == Kind::Pose {
-                86.
-            } else {
-                64.
-            };
             Rect::from_min_size(
                 origin + Vec2::from(node.xy) * self.zoom,
-                Vec2::new(175., height) * self.zoom,
+                card_size(node) * self.zoom,
             )
         };
         let cards: BTreeMap<_, _> = visible.iter().map(|&id| (id, card(id))).collect();
@@ -471,6 +488,17 @@ impl Canvas {
         }
         (changed, action)
     }
+}
+
+fn card_size(node: &Node) -> Vec2 {
+    let height = if node.collapsed {
+        30.
+    } else if node.data.kind() == Kind::Pose {
+        86.
+    } else {
+        64.
+    };
+    Vec2::new(175., height)
 }
 
 impl Motion {

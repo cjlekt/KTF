@@ -42,6 +42,22 @@ fn default_import_model() -> std::path::PathBuf {
 
 fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut args = std::env::args_os().skip(1).peekable();
+    if args.next_if(|arg| arg == "--editor-launch-check").is_some() {
+        let expected = args.next().ok_or("Usage: ktf --editor-launch-check COMMIT [MODEL]")?;
+        if expected.to_str().is_none_or(|commit| Some(commit) != option_env!("KTF_EDITOR_BUILD_COMMIT")) {
+            return Err("The editor was built for a different Git commit".into());
+        }
+        let path = args.next().map_or_else(default_import_model, std::path::PathBuf::from);
+        if args.next().is_some() {
+            return Err("Usage: ktf --editor-launch-check COMMIT [MODEL]".into());
+        }
+        let (rig, surface) = imported_rig::ImportedRig::load(&path)?;
+        if rig.joint_ids.is_empty() || surface.body_faces.is_empty() {
+            return Err("The editor verification model has no rig or surface".into());
+        }
+        println!("KAF editor {} verified", expected.to_string_lossy());
+        return Ok(());
+    }
     if let Some(mode) = args.next_if(|arg| arg == "--bone-lab" || arg == "--bone-lab-audit" || arg == "--bone-lab-v3-audit") {
         let data = if mode != "--bone-lab" {
             let path = std::path::PathBuf::from(args.next().ok_or("Bone Lab audit requires NEW_DIRECTORY")?);
