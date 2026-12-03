@@ -11,6 +11,9 @@ mod anatomy_graph;
 mod anatomy_landmarks;
 mod anatomy_project;
 mod bone_edit;
+mod forearm_stop;
+#[cfg(test)]
+mod forearm_stop_audit;
 mod skeleton_display;
 mod workspace;
 use workspace::{Layout, Workspace};
@@ -1098,6 +1101,7 @@ include!("pose_paint.rs");
 include!("polygon_view.rs");
 struct Model {
     paint: PosePaint,
+    forearm_stop: Option<forearm_stop::ForearmStop>,
     adaptive: bool,
     bindings: Vec<Option<(usize, usize, f32)>>,
     breasts: [Option<usize>; 2],
@@ -1115,6 +1119,14 @@ struct Model {
 }
 
 impl Model {
+    fn configure_forearm_stop(&mut self, points: &[anatomy_project::MarkedSurfacePoint], enabled: bool) {
+        if !enabled || points.len() < 3 {
+            self.forearm_stop = None;
+        } else if self.forearm_stop.as_ref().is_none_or(|stop| !stop.matches(points)) {
+            self.forearm_stop = forearm_stop::ForearmStop::new(self, points);
+        }
+    }
+
     fn skinning_only(&mut self, girdle: bool, positions: &mut Vec<Vec3>) {
         let offsets = girdle
             .then(|| self.rig.shoulder_girdle_offsets(self.arms, &self.offsets))
@@ -1242,6 +1254,18 @@ impl Model {
         if corrected.is_some() {
             before = self.rig.evaluate(None, 0.0, offsets);
         }
+        let limited = self.forearm_stop.as_mut()
+            .and_then(|stop| stop.constrain(&self.rig, &before, offsets));
+        let offsets = if let Some(limited) = &limited {
+            #[cfg(test)]
+            let started = std::time::Instant::now();
+            before = self.rig.evaluate(None, 0.0, limited);
+            #[cfg(test)]
+            if let Some(stop) = &mut self.forearm_stop {
+                stop.last.skinning_ms = started.elapsed().as_secs_f64() * 1000.0;
+            }
+            limited
+        } else { offsets };
         self.gravity.apply(&mut before);
         let mut p = before.clone();
         self.leg_contact.apply(&self.surface, &mut p);
@@ -1292,11 +1316,16 @@ impl Model {
         p
     }
 
-    fn pose(&mut self) {
+    fn resolve_pose(&mut self) -> Vec<Vec3> {
         let mut positions = self.surface_with_drivers();
         let active = self.contact_pose_active();
         self.leg_contact
             .advance_imported(&self.surface, &mut positions, active);
+        positions
+    }
+
+    fn pose(&mut self) {
+        let positions = self.resolve_pose();
         self.update_pose_mesh(&positions, true);
     }
 
@@ -1642,6 +1671,7 @@ impl Viewer {
         mesh.set_imported_uv(&rig.appearance.face_uv);
         let mut model = Model {
             paint: PosePaint::default(),
+            forearm_stop: None,
             adaptive: true,
             bindings: rig.tissue_bindings(rig.breast_joints()),
             breasts: rig.breast_joints(),
@@ -2266,6 +2296,7 @@ mod tests {
         let mask = vec![0.0; surface.rest.len()];
         let model = Model {
             paint: PosePaint::default(),
+            forearm_stop: None,
             adaptive: true,
             bindings: rig.tissue_bindings(rig.breast_joints()),
             breasts: rig.breast_joints(),
@@ -2513,6 +2544,7 @@ mod tests {
                 offsets: vec![Vec3::ZERO; rig.node_count()],
                 joint: Some(joint),
                 paint: Default::default(),
+                forearm_stop: None,
                 adaptive: false,
                 bindings: rig.tissue_bindings(rig.breast_joints()),
                 breasts: rig.breast_joints(),
@@ -2596,6 +2628,7 @@ mod tests {
         let mask = vec![0.0; surface.rest.len()];
         let mut model = Model {
             paint: PosePaint::default(),
+            forearm_stop: None,
             adaptive: false,
             bindings: rig.tissue_bindings(rig.breast_joints()),
             breasts: rig.breast_joints(),
@@ -2877,6 +2910,7 @@ mod tests {
             offsets: vec![Vec3::ZERO; rig.node_count()],
             joint: Some(joint),
             paint: PosePaint::default(),
+            forearm_stop: None,
             adaptive: true,
             bindings: rig.tissue_bindings(rig.breast_joints()),
             breasts: rig.breast_joints(),

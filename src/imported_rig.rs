@@ -596,6 +596,10 @@ pub struct Retarget {
 }
 
 impl Retarget {
+    pub(crate) fn rest_rotation(&self, joint: usize) -> Quat {
+        self.rest_rotations[joint]
+    }
+
     pub fn set_joint(&mut self, role: JointRole, joint: Option<usize>) {
         if joint.is_some() {
             for slot in &mut self.joints {

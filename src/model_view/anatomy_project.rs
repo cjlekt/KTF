@@ -329,6 +329,8 @@ impl Graph {
 #[derive(Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub(super) struct Components {
     pub contact: bool,
+    #[serde(default)]
+    pub forearm_stop: bool,
     pub folds: bool,
     pub preserve_volume: bool,
     pub shoulder_assist: bool,
@@ -343,6 +345,7 @@ impl Default for Components {
     fn default() -> Self {
         Self {
             contact: false,
+            forearm_stop: false,
             folds: false,
             preserve_volume: true,
             shoulder_assist: false,

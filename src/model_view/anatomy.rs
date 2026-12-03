@@ -94,6 +94,7 @@ impl Editor {
             },
             |m| Components {
                 contact: true,
+                forearm_stop: false,
                 folds: m.skin.is_some(),
                 preserve_volume: m.rig.preserve_volume,
                 shoulder_assist: true,
@@ -748,10 +749,26 @@ impl Editor {
         ui: &mut egui::Ui,
         tool: &mut TouchTool,
         functional_available: bool,
+        stop_marks: Option<usize>,
     ) {
         let c = &mut self.doc.current_mut().components;
         let before = *c;
         ui.checkbox(&mut c.contact, "Контакт и ткани");
+        let stop_supported = c.contact && !crate::ipc_contact::enabled()
+            && c.functional_strength.unwrap_or(0.0) == 0.0;
+        ui.add_enabled(
+            stop_supported,
+            egui::Checkbox::new(&mut c.forearm_stop, "Ограничитель левого предплечья (эксп.)"),
+        )
+        .on_hover_text("Учитывает размеченную переднюю поверхность туловища вместе со штатным контактом.")
+        .on_disabled_hover_text("Доступен со штатным контактом без IPC и функционального плечевого пояса.");
+        if c.forearm_stop && stop_supported {
+            if let Some(marks) = stop_marks {
+                ui.weak(format!("Опорных точек передней границы: {marks}"));
+            } else {
+                ui.weak("Нет подходящей разметки передней поверхности туловища.");
+            }
+        }
         ui.checkbox(&mut c.folds, "Складки");
         ui.checkbox(&mut c.preserve_volume, "Сохранение объёма при скиннинге");
         ui.checkbox(&mut c.shoulder_assist, "Помощь плечевого пояса");
@@ -915,31 +932,8 @@ impl Viewer {
         let Some((editor, model)) = self.anatomy.as_ref().zip(self.model.as_mut()) else {
             return;
         };
-        let config = editor.doc.current();
-        let components = config.components;
-        model.offsets.fill(Vec3::ZERO);
-        model
-            .rig
-            .manual_translation_mm
-            .resize(model.offsets.len(), Vec3::ZERO);
-        model.rig.manual_translation_mm.fill(Vec3::ZERO);
-        for (&id, edit) in &config.manual {
-            model.offsets[id] = Vec3::from_array(edit.rotation_deg);
-            model.rig.manual_translation_mm[id] = Vec3::from_array(edit.translation_mm);
-        }
+        model.apply_anatomy_configuration(editor.doc.current(), &editor.doc.surface_points);
         model.joint = editor.doc.selected.last().copied();
-        model.rig.preserve_volume = components.preserve_volume;
-        model.rig.shoulder_assist_enabled = components.shoulder_assist;
-        if let Some(strength) = model.rig.functional_girdle_strength() {
-            *strength = components.functional_strength.unwrap_or(0.);
-        }
-        model.adaptive = components.adaptive;
-        model.gravity.strength = components.gravity;
-        model.leg_contact.chest_pressure = components.chest_pressure;
-        model.leg_contact.repulsion = components.repulsion;
-        if model.skin.is_some() != components.folds {
-            model.set_skin(components.folds);
-        }
     }
 
     pub(super) fn refresh_anatomy_pose(&mut self) {
@@ -948,7 +942,45 @@ impl Viewer {
         model.add_pose_drivers(&mut self.spare_positions);
         model.update_pose_mesh(&self.spare_positions, true);
     }
+}
 
+impl Model {
+    pub(super) fn apply_anatomy_configuration(
+        &mut self,
+        config: &Configuration,
+        points: &[MarkedSurfacePoint],
+    ) {
+        let components = config.components;
+        self.offsets.fill(Vec3::ZERO);
+        self.rig
+            .manual_translation_mm
+            .resize(self.offsets.len(), Vec3::ZERO);
+        self.rig.manual_translation_mm.fill(Vec3::ZERO);
+        for (&id, edit) in &config.manual {
+            self.offsets[id] = Vec3::from_array(edit.rotation_deg);
+            self.rig.manual_translation_mm[id] = Vec3::from_array(edit.translation_mm);
+        }
+        self.rig.preserve_volume = components.preserve_volume;
+        self.rig.shoulder_assist_enabled = components.shoulder_assist;
+        if let Some(strength) = self.rig.functional_girdle_strength() {
+            *strength = components.functional_strength.unwrap_or(0.);
+        }
+        self.adaptive = components.adaptive;
+        self.gravity.strength = components.gravity;
+        self.leg_contact.chest_pressure = components.chest_pressure;
+        self.leg_contact.repulsion = components.repulsion;
+        if self.skin.is_some() != components.folds {
+            self.set_skin(components.folds);
+        }
+        self.configure_forearm_stop(
+            points,
+            components.contact && components.forearm_stop && !crate::ipc_contact::enabled()
+                && components.functional_strength.unwrap_or(0.0) == 0.0,
+        );
+    }
+}
+
+impl Viewer {
     pub(super) fn anatomy_panels(&mut self, ctx: &egui::Context) -> super::workspace::PanelChanges {
         let mut immediate = None;
         let old_contact = self.anatomy.as_ref().unwrap().components().contact;
@@ -1357,6 +1389,7 @@ impl Viewer {
                                         ui,
                                         &mut self.tool,
                                         model.rig.functional_girdle_strength().is_some(),
+                                        model.forearm_stop.as_ref().map(|stop| stop.marks),
                                     );
                                     if editor.components().contact
                                         && self.tool == TouchTool::Driver
