@@ -214,6 +214,7 @@ mod tests {
 // Changing other vertices (or applying this mask to a different rig) would
 // modify influences that were not implicated in the recorded fold.
 pub(super) const CAPTURED_RIG_SIGNATURE: u64 = 0x026cbf79e005d6a7;
+pub(super) const CAPTURED_LEFT_UPPER_ARM: usize = 44;
 const LEFT_UNDERARM_PATCH: [usize; 37] = [
     316, 2009, 2240, 2272, 2385, 3345, 6126, 6436, 9526, 9636, 10044, 10156, 10275, 10382,
     10568, 12095, 12261, 13840, 13864, 13869, 13872, 13874, 13895, 16934, 17093, 18685, 18696,
@@ -221,7 +222,7 @@ const LEFT_UNDERARM_PATCH: [usize; 37] = [
 ];
 
 impl super::ImportedRig {
-    pub(super) fn smooth_captured_shoulder_patch(&mut self, surface: &Surface) {
+    pub(super) fn smooth_captured_shoulder_patch(&mut self, neighbors: &[Vec<(usize, f32)>]) {
         #[cfg(test)]
         if std::env::var_os("KAF_AUDIT_ORIGINAL_SHOULDER_WEIGHTS").is_some() {
             return;
@@ -231,10 +232,9 @@ impl super::ImportedRig {
         }
         let mesh = &mut self.meshes[0];
         let Some(skin) = mesh.skin else { return };
-        let Some(upper_slot) = self.skins[skin].joints.iter().position(|&id| id == 44) else {
+        let Some(upper_slot) = self.skins[skin].joints.iter().position(|&id| id == CAPTURED_LEFT_UPPER_ARM) else {
             return;
         };
-        let neighbors = graph(surface);
         let upper_weight = |vertex: usize| {
             mesh.vertices[vertex]
                 .weights
@@ -268,4 +268,116 @@ impl super::ImportedRig {
             mesh.vertices[id].adjusted_weights = Some(weights);
         }
     }
+}
+
+// KTF-BUG-LEFT-CHEST-WEIGHT-TRANSITION: on the captured rig, the neighboring
+// quads on the arm side gain humerus influence too abruptly across the rim.
+// Smooth once on import in rest-mesh distance, with a fixed exterior and a C1
+// blend to the existing shoulder weights near the rim of the edited patch.
+const LEFT_CHEST_RIM: [usize; 3] = [2531, 15247, 4853];
+
+pub(super) struct ChestTransitionVertex {
+    id: usize,
+    base: Box<[(usize, f32)]>,
+    target: Box<[f32]>,
+}
+
+impl super::ImportedRig {
+    pub(super) fn prepare_captured_left_chest_transition(
+        &mut self,
+        neighbors: &[Vec<(usize, f32)>],
+    ) {
+        #[cfg(test)]
+        if std::env::var_os("KAF_AUDIT_ORIGINAL_LEFT_CHEST_WEIGHTS").is_some() {
+            return;
+        }
+        const PATCH_RADIUS: f32 = 0.135;
+        const FULL_STRENGTH_RADIUS: f32 = 0.045;
+        if self.meshes.len() != 1 {
+            return;
+        }
+        let mesh = &mut self.meshes[0];
+        let Some(skin) = mesh.skin else { return };
+        let Some(upper_slot) = self.skins[skin].joints.iter().position(|&id| id == CAPTURED_LEFT_UPPER_ARM) else {
+            return;
+        };
+        let original: Vec<_> = mesh.vertices.iter().map(|vertex| {
+            vertex.skin_weights().iter().find_map(|&(slot, weight)| {
+                (slot == upper_slot).then_some(weight)
+            }).unwrap_or(0.0)
+        }).collect();
+
+        let distances = surface_distances(neighbors, LEFT_CHEST_RIM, |_| true, PATCH_RADIUS);
+        let patch: Vec<_> = distances.iter().zip(&original).enumerate()
+            .filter(|&(_, (&distance, &weight))| distance < PATCH_RADIUS && weight > 0.05 && weight < 0.8)
+            .map(|(id, (&distance, _))| {
+                let t = ((PATCH_RADIUS - distance) / (PATCH_RADIUS - FULL_STRENGTH_RADIUS)).min(1.0);
+                (id, t * t * (3.0 - 2.0 * t))
+            })
+            .collect();
+
+        let mut smoothed = original.clone();
+        let mut next = Vec::with_capacity(patch.len());
+        // Continued diffusion in the calibrated area provided little improvement
+        // to the measured folds after this load-time budget.
+        for _ in 0..32 {
+            next.clear();
+            next.extend(patch.iter().map(|&(id, _)| {
+                let adjacent = &neighbors[id];
+                adjacent.iter().map(|&(other, _)| smoothed[other]).sum::<f32>()
+                    / adjacent.len() as f32
+            }));
+            for (&(id, _), &value) in patch.iter().zip(&next) {
+                smoothed[id] = value;
+            }
+        }
+        for (id, strength) in patch {
+            let previous = original[id];
+            let upper = previous + strength * (smoothed[id] - previous);
+            let scale = (1.0 - upper) / (1.0 - previous);
+            let vertex = &mut mesh.vertices[id];
+            let base: Box<[_]> = vertex.skin_weights().into();
+            let target = base.iter().map(|&(slot, weight)| {
+                if slot == upper_slot { upper } else { weight * scale }
+            }).collect();
+            vertex.adjusted_weights = Some(base.clone());
+            self.left_chest_patch.push(ChestTransitionVertex { id, base, target });
+        }
+    }
+
+    pub(super) fn update_captured_left_chest_transition(&mut self, shoulder: Option<Vec3>) {
+        if self.left_chest_patch.is_empty() {
+            return;
+        }
+        let mix = shoulder.map_or(0.0, left_chest_transition_mix);
+        if mix == self.left_chest_mix {
+            return;
+        }
+        let mesh = &mut self.meshes[0];
+        for patch in &self.left_chest_patch {
+            let active = mesh.vertices[patch.id]
+                .adjusted_weights
+                .as_mut()
+                .expect("prepared chest patch owns its active weights");
+            for ((weight, &(_, base)), &target) in active.iter_mut().zip(patch.base.iter()).zip(patch.target.iter()) {
+                weight.1 = base + (target - base) * mix;
+            }
+        }
+        self.left_chest_mix = mix;
+    }
+}
+
+fn left_chest_transition_mix(shoulder: Vec3) -> f32 {
+    let smooth = |t: f32| {
+        let t = t.clamp(0.0, 1.0);
+        t * t * (3.0 - 2.0 * t)
+    };
+    // This corrective is limited to this rig's downward arm swing, near the
+    // inward compression of the left breast rim. Extending it through the
+    // whole turn introduced folds elsewhere and worsened late contact.
+    let near_compression = smooth((shoulder.x - 18.5) / 3.0)
+        * smooth((30.0 - shoulder.x) / 2.9);
+    let downward_swing = smooth((-shoulder.z - 61.0) / 6.0);
+    let low_twist = smooth((19.0 - shoulder.y.abs()) / 8.0);
+    near_compression * downward_swing * low_twist
 }

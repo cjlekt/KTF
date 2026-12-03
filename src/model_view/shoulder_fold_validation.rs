@@ -186,7 +186,7 @@ fn compare_saved_shoulder_trajectory() {
                 .unwrap();
         }
         let units = resolved.rig.world_units_per_ktf_unit * 1000.0;
-        let refined = matches!(step, 11 | 12 | 16 | 17 | 23 | 24 | 25);
+        let refined = matches!(step, 11 | 12 | 15..=18 | 23..=25 | 33);
         let forearm_depth = forearm_metric.depth(&points, units, refined);
         let upper_depth = upper_metric.depth(&points, units, refined);
         let pose_points =

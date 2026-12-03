@@ -592,6 +592,8 @@ pub struct ImportedRig {
     pub(crate) bone_profile_path: Option<std::path::PathBuf>,
     shoulder_weights_ms: Option<f64>,
     calibrated_shoulder_patch: bool,
+    left_chest_patch: Vec<shoulder_weights::ChestTransitionVertex>,
+    left_chest_mix: f32,
     rib_slide: Option<RibSlide>,
     shoulder_motion: Vec<ShoulderMotion>,
     directional_pairs: Vec<DirectionalPair>,
@@ -1147,6 +1149,8 @@ impl ImportedRig {
             bone_profile_path: None,
             shoulder_weights_ms: None,
             calibrated_shoulder_patch: false,
+            left_chest_patch: Vec::new(),
+            left_chest_mix: 0.0,
             rib_slide: None,
             shoulder_motion: Vec::new(),
             directional_pairs: Vec::new(),
@@ -1192,7 +1196,9 @@ impl ImportedRig {
             rig.adjust_shoulder_weights(&surface, directional);
             rig.shoulder_weights_ms = Some(start.elapsed().as_secs_f64() * 1000.);
         } else if rig.calibrated_shoulder_patch {
-            rig.smooth_captured_shoulder_patch(&surface);
+            let neighbors = shoulder_weights::graph(&surface);
+            rig.smooth_captured_shoulder_patch(&neighbors);
+            rig.prepare_captured_left_chest_transition(&neighbors);
         }
         Ok((rig, surface))
     }
@@ -2686,6 +2692,12 @@ impl ImportedRig {
         motion: Option<(&Retarget, &MotionPose)>, drivers: &[(usize, f32)],
         adjustments: &[Option<(usize, usize, f32)>], positions: &mut Vec<Vec3>,
     ) {
+        let chest_pose = if clip.is_none() && motion.is_none() {
+            offsets.get(shoulder_weights::CAPTURED_LEFT_UPPER_ARM).copied()
+        } else {
+            None
+        };
+        self.update_captured_left_chest_transition(chest_pose);
         self.evaluated_weight_adjustments.clear();
         self.evaluated_weight_adjustments.extend_from_slice(adjustments);
         self.evaluated_translation.resize(self.nodes.len(), Vec3::ZERO);
