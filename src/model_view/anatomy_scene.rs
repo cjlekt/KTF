@@ -274,7 +274,7 @@ pub(super) fn surface_points(
                 .surface_points
                 .iter()
                 .enumerate()
-                .filter_map(|(i, &point)| Some((i, project(point)?.distance_sq(p))))
+                .filter_map(|(i, point)| Some((i, project(point.attachment)?.distance_sq(p))))
                 .filter(|&(_, distance)| distance <= 64.0)
                 .min_by(|a, b| a.1.total_cmp(&b.1))
                 .map(|(i, _)| i)
@@ -320,8 +320,11 @@ pub(super) fn surface_points(
     let painter = ui.painter().with_clip_rect(rect);
     let selected = editor.selected_surface_point.filter(|_| editor.surface_points_active());
     let partner = selected.and_then(|id| editor.doc.surface_point_partner(id));
-    for (index, point) in editor.doc.surface_points.iter().copied().enumerate() {
-        if partner == Some(index) && selected.is_some_and(|id| editor.doc.surface_points[id] == point) {
+    for (index, marked) in editor.doc.surface_points.iter().enumerate() {
+        let point = marked.attachment;
+        if partner == Some(index)
+            && selected.is_some_and(|id| editor.doc.surface_points[id].attachment == point)
+        {
             continue;
         }
         if let Some(center) = project(point) {

@@ -8,6 +8,7 @@ use glam::Vec3;
 
 use super::{
     anatomy_graph::{self as graph_ui, Action, Canvas},
+    anatomy_landmarks::BoneLandmarkInput,
     anatomy_project::*,
     skeleton_display::{self, Overlay},
     Model, TouchTool, Viewer,
@@ -880,7 +881,15 @@ impl Viewer {
             .iter()
             .map(|&id| (id, editor.snapshot(model, id)))
             .collect();
-        let evaluated = serde_json::json!({ "current_local_pose": poses });
+        let bone_landmarks = BoneLandmarkInput::from_mesh(
+            &editor.doc,
+            &model.mesh,
+            model.rig.world_units_per_ktf_unit,
+        )?;
+        let evaluated = serde_json::json!({
+            "current_local_pose": poses,
+            "bone_landmarks": bone_landmarks,
+        });
         let project = Project::new(
             resource,
             editor.doc.clone(),
@@ -1590,12 +1599,17 @@ impl Editor {
         } else {
             None
         };
-        self.selected_surface_point = Some(self.doc.add_surface_point(point, mirror));
-        self.mark_dirty();
+        match self.doc.add_surface_point(point, mirror) {
+            Ok(index) => {
+                self.selected_surface_point = Some(index);
+                self.mark_dirty();
+            }
+            Err(error) => self.status = error.into(),
+        }
     }
 
     fn move_surface_point(&mut self, model: &Model, index: usize, point: SurfacePoint) {
-        let mut changed = self.doc.surface_points[index] != point;
+        let mut changed = self.doc.surface_points[index].attachment != point;
         if self.surface_point_symmetry {
             if let Some(partner) = self.doc.surface_point_partner(index) {
                 let mirror = match self.mirror_surface_point(model, point) {
@@ -1603,11 +1617,11 @@ impl Editor {
                     Some(MirrorPoint::Center) => point,
                     None => return,
                 };
-                changed |= self.doc.surface_points[partner] != mirror;
-                self.doc.surface_points[partner] = mirror;
+                changed |= self.doc.surface_points[partner].attachment != mirror;
+                self.doc.surface_points[partner].attachment = mirror;
             }
         }
-        self.doc.surface_points[index] = point;
+        self.doc.surface_points[index].attachment = point;
         if changed {
             self.mark_dirty();
         }

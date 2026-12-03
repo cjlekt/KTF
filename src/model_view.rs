@@ -8,6 +8,7 @@ use std::path::Path;
 pub(crate) mod audit;
 mod anatomy;
 mod anatomy_graph;
+mod anatomy_landmarks;
 mod anatomy_project;
 mod bone_edit;
 mod skeleton_display;

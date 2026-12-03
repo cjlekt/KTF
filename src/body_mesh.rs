@@ -16,6 +16,11 @@ pub struct BodyMesh {
 }
 
 impl BodyMesh {
+    pub(crate) fn triangle_positions(&self, face: usize) -> Option<[Vec3; 3]> {
+        let indices = self.indices.chunks_exact(3).nth(face)?;
+        Some([0, 1, 2].map(|i| Vec3::from_array(self.vertices[indices[i] as usize].position)))
+    }
+
     pub fn new(surface: &Surface, mask: &[f32]) -> Self {
         let mut offset = 0;
         let mut indices = Vec::new();

@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 pub(super) type BoneId = usize;
 pub(super) type NodeId = u64;
 pub(super) type Joints = [[f32; 3]; 2];
+pub(super) type SurfacePointId = u32;
 
 #[derive(Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
 pub(super) struct BoneEdit {
@@ -386,9 +387,27 @@ pub(super) struct Document {
     pub active: Option<usize>,
     pub selected: Vec<BoneId>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub surface_points: Vec<SurfacePoint>,
+    pub surface_points: Vec<MarkedSurfacePoint>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub surface_point_pairs: Vec<[usize; 2]>,
+    #[serde(default = "first_surface_point_id", skip_serializing_if = "is_first_surface_point_id")]
+    next_surface_point_id: SurfacePointId,
+}
+
+fn first_surface_point_id() -> SurfacePointId {
+    1
+}
+
+fn is_first_surface_point_id(id: &SurfacePointId) -> bool {
+    *id == first_surface_point_id()
+}
+
+#[derive(Clone, Copy, Serialize, Deserialize)]
+pub(super) struct MarkedSurfacePoint {
+    #[serde(default)]
+    pub id: SurfacePointId,
+    #[serde(flatten)]
+    pub attachment: SurfacePoint,
 }
 
 #[derive(Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -413,6 +432,7 @@ impl Document {
             selected: Vec::new(),
             surface_points: Vec::new(),
             surface_point_pairs: Vec::new(),
+            next_surface_point_id: first_surface_point_id(),
         }
     }
 
@@ -430,14 +450,18 @@ impl Document {
         &mut self,
         point: SurfacePoint,
         mirror: Option<SurfacePoint>,
-    ) -> usize {
+    ) -> Result<usize, &'static str> {
         let index = self.surface_points.len();
-        self.surface_points.push(point);
+        let id = self.next_surface_point_id;
+        self.next_surface_point_id = id
+            .checked_add(1 + u32::from(mirror.is_some()))
+            .ok_or("Закончились идентификаторы опорных точек.")?;
+        self.surface_points.push(MarkedSurfacePoint { id, attachment: point });
         if let Some(mirror) = mirror {
-            self.surface_points.push(mirror);
+            self.surface_points.push(MarkedSurfacePoint { id: id + 1, attachment: mirror });
             self.surface_point_pairs.push([index, index + 1]);
         }
-        index
+        Ok(index)
     }
 
     pub(super) fn remove_surface_point(&mut self, index: usize) {
@@ -453,8 +477,26 @@ impl Document {
         });
     }
 
+    fn restore_surface_point_ids(&mut self) -> Result<(), String> {
+        let mut ids = BTreeSet::new();
+        let invalid = "Некорректные идентификаторы опорных точек.";
+        for point in self.surface_points.iter().filter(|point| point.id != 0) {
+            if !ids.insert(point.id) {
+                return Err(invalid.into());
+            }
+        }
+        let first_unused = ids.last().copied().unwrap_or(0).checked_add(1).ok_or(invalid)?;
+        let mut next = self.next_surface_point_id.max(first_unused);
+        for point in self.surface_points.iter_mut().filter(|point| point.id == 0) {
+            point.id = next;
+            next = next.checked_add(1).ok_or(invalid)?;
+        }
+        self.next_surface_point_id = next;
+        Ok(())
+    }
+
     pub(super) fn validate_surface_points(&self, triangle_count: usize) -> Result<(), String> {
-        if self.surface_points.iter().any(|point| {
+        if self.surface_points.iter().map(|point| point.attachment).any(|point| {
             point.triangle >= triangle_count
                 || !point
                     .barycentric
@@ -656,6 +698,7 @@ impl Project {
         for profile in project.geometric_profiles.values() {
             profile.validate().map_err(str::to_owned)?;
         }
+        project.anatomy.restore_surface_point_ids()?;
         Ok(project)
     }
 
@@ -705,6 +748,7 @@ fn coordinates() -> serde_json::Value {
         "weight_vertex_order": "KTF imported welded vertex order, grouped by mesh",
         "pose_parameter_units": ["Percent", "Degrees", "Millimeters"],
         "surface_point_triangle": "zero-based KTF render triangle index for resource.subdivision",
+        "surface_point_id": "stable positive integer within the project",
         "surface_point_barycentric": "unitless weights in render triangle vertex order",
         "surface_point_pairs": "pairs of zero-based indices into anatomy.surface_points"
     })
@@ -749,22 +793,41 @@ mod tests {
     fn surface_point_symmetry_pairs_roundtrip_without_retrofitting_old_points() {
         let point = |triangle| SurfacePoint { triangle, barycentric: [1., 0., 0.] };
         let mut old = Document::new(Components::default());
-        old.add_surface_point(point(0), None);
-        let old_json = serde_json::to_value(old).unwrap();
+        old.add_surface_point(point(0), None).unwrap();
+        let mut old_json = serde_json::to_value(old).unwrap();
+        old_json.as_object_mut().unwrap().remove("next_surface_point_id");
+        old_json["surface_points"][0].as_object_mut().unwrap().remove("id");
         assert!(old_json.get("surface_point_pairs").is_none());
         let mut doc: Document = serde_json::from_value(old_json).unwrap();
+        doc.restore_surface_point_ids().unwrap();
+        assert_eq!(doc.surface_points[0].id, 1);
         assert_eq!(doc.surface_point_partner(0), None);
 
-        doc.add_surface_point(point(1), Some(point(2)));
-        doc.add_surface_point(point(3), Some(point(4)));
+        doc.add_surface_point(point(1), Some(point(2))).unwrap();
+        doc.add_surface_point(point(3), Some(point(4))).unwrap();
         let mut restored: Document = serde_json::from_value(serde_json::to_value(doc).unwrap()).unwrap();
         restored.validate_surface_points(5).unwrap();
         assert_eq!(restored.surface_point_partner(2), Some(1));
         restored.remove_surface_point(1);
+        assert_eq!(restored.surface_points[1].id, 3);
         assert_eq!(restored.surface_point_partner(1), None);
         assert_eq!(restored.surface_point_partner(2), Some(3));
         restored.surface_point_pairs.push([0, 2]);
         assert!(restored.validate_surface_points(5).is_err());
+    }
+
+    #[test]
+    fn bone_landmark_ids_are_not_reused_after_delete_and_reload() {
+        let point = SurfacePoint { triangle: 0, barycentric: [1., 0., 0.] };
+        let mut doc = Document::new(Components::default());
+        doc.add_surface_point(point, Some(point)).unwrap();
+        doc.remove_surface_point(1);
+        doc.remove_surface_point(0);
+        let mut restored: Document =
+            serde_json::from_value(serde_json::to_value(doc).unwrap()).unwrap();
+        restored.restore_surface_point_ids().unwrap();
+        restored.add_surface_point(point, None).unwrap();
+        assert_eq!(restored.surface_points[0].id, 3);
     }
 
     #[test]
