@@ -33,19 +33,15 @@ if ($Task -eq 'build') {
         $check = @('--editor-launch-check', $commit)
         if ($VerificationModel) {
             $modelPath = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($VerificationModel)
-            $check += '"' + $modelPath + '"'
+            $check += $modelPath
         }
         Publish-KtfEditor -Root $root -SourceExe (Join-Path $env:CARGO_TARGET_DIR 'release\ktf.exe') -Commit $commit -Verify {
             param($candidate)
-            $probe = Start-Process -FilePath $candidate -ArgumentList $check -WorkingDirectory $root -NoNewWindow -PassThru
+            Push-Location -LiteralPath $root
             try {
-                if (-not $probe.WaitForExit(45000)) {
-                    $probe.Kill()
-                    $probe.WaitForExit()
-                    throw 'Editor verification timed out.'
-                }
-                if ($probe.ExitCode -ne 0) { throw "Editor verification failed (exit $($probe.ExitCode))." }
-            } finally { $probe.Dispose() }
+                & $candidate @check
+                if ($LASTEXITCODE -ne 0) { throw "Editor verification failed (exit $LASTEXITCODE)." }
+            } finally { Pop-Location }
         }
     } finally { $lock.Dispose() }
     exit 0
