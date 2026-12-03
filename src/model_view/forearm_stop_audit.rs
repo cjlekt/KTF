@@ -131,7 +131,8 @@ fn landmark_forearm_stop_on_saved_scene() {
     assert_eq!(project.anatomy.surface_points.len(), 271);
     assert_eq!(project.anatomy.surface_point_pairs.len(), 135);
     assert_eq!(project.resource.subdivision, 0);
-    let make_model = |limit: bool| {
+    let comparing_search = std::env::var_os("KAF_CONTACT_OPT_COMPARE").is_some();
+    let make_model = |limit: bool, search: bool| {
         let (mut rig, surface) = ImportedRig::load(&project.resource.path).unwrap();
         project.validate_rig(&rig, surface.rest.len()).unwrap();
         rig.bone_profiles = project.geometric_profiles.clone();
@@ -168,12 +169,24 @@ fn landmark_forearm_stop_on_saved_scene() {
         let mut config = project.anatomy.current().clone();
         assert!(config.components.contact);
         config.components.forearm_stop = limit;
+        config.components.contact_search_hint = search;
         model.apply_anatomy_configuration(&config, &project.anatomy.surface_points);
         model
     };
     let build = Instant::now();
-    let mut baseline = make_model(false);
-    let mut limited = make_model(true);
+    let mut baseline = make_model(comparing_search, false);
+    let mut limited = make_model(true, comparing_search);
+    let search_faces = limited
+        .leg_contact
+        .search
+        .as_ref()
+        .map(|search| search.marked_faces);
+    if comparing_search {
+        assert!(
+            search_faces.is_some(),
+            "the annotated region must reach the contact search"
+        );
+    }
     let setup_ms = build.elapsed().as_secs_f64() * 1000.0;
     let stop = limited.forearm_stop.as_ref().expect("marked torso patch");
     let [side, up, front] = stop.axes_for_audit();
@@ -217,13 +230,35 @@ fn landmark_forearm_stop_on_saved_scene() {
     let units = baseline.rig.world_units_per_ktf_unit * 1000.0;
     for (index, (phase, a, b)) in commands.into_iter().enumerate() {
         let mut frames = vec![];
-        for (mode, model) in [("standard", &mut baseline), ("guard", &mut limited)] {
+        let mut reference = None;
+        let modes = if comparing_search {
+            ["guard", "local"]
+        } else {
+            ["standard", "guard"]
+        };
+        for (mode, model) in [(modes[0], &mut baseline), (modes[1], &mut limited)] {
             model.offsets[upper] = a;
             model.offsets[lower] = b;
+            let capture = mode != "standard" && matches!(index, 4 | 8 | 11 | 13 | 16 | 20);
+            crate::contact_profile::begin(capture);
             let start = Instant::now();
             let points = model.resolve_pose();
             model.update_pose_mesh(&points, true);
             let ms = start.elapsed().as_secs_f64() * 1000.0;
+            let trace = crate::contact_profile::finish();
+            if comparing_search {
+                if mode == "guard" {
+                    reference = Some(points.clone());
+                } else {
+                    let expected = reference.take().unwrap();
+                    assert!(
+                        expected.iter().zip(&points).all(|(a, b)| {
+                            a.to_array().map(f32::to_bits) == b.to_array().map(f32::to_bits)
+                        }),
+                        "the accelerated search changed the final mesh at frame {index}"
+                    );
+                }
+            }
             let (depth, refined) = metric.depth(&points, units, matches!(index, 4..=20));
             let crossings = metric.transverse_crossings(model, &points);
             let p = model.rig.anatomy_point(upper, [0.0; 3]);
@@ -236,13 +271,20 @@ fn landmark_forearm_stop_on_saved_scene() {
                 .unwrap_or_default();
             let row = json!({"mode":mode, "ms":ms, "independent_depth_mm":depth,
                 "refined_depth_mm":refined, "transverse_crossings":crossings, "guard_ms":stats.ms,
-                "guard_skinning_ms":stats.skinning_ms,
+                "guard_skinning_ms":stats.skinning_ms, "profile":trace.ms,
+                "fallback_iterations":model.leg_contact.fallback_iterations.get(),
                 "proxy_before_mm":stats.before*units, "proxy_after_mm":stats.after*units,
                 "corrected":stats.corrected, "bone_lengths_mm":[p.distance(q)*units,q.distance(wrist)*units],
                 "wrist_local_mm":[wrist.dot(side)*units,wrist.dot(up)*units,wrist.dot(front)*units]});
             frames.push(row);
             if matches!(index, 7..=14) {
                 snapshots.push(json!({"index":index, "mode":mode, "vertices": points.iter().map(|p| p.to_array()).collect::<Vec<_>>() }));
+            }
+            if capture {
+                for (stage, vertices) in trace.snapshots.into_iter().chain([("final", points)]) {
+                    snapshots.push(json!({"index":index, "mode":mode, "stage":stage,
+                        "vertices":vertices.iter().map(|p| p.to_array()).collect::<Vec<_>>() }));
+                }
             }
         }
         eprintln!(
@@ -269,7 +311,9 @@ fn landmark_forearm_stop_on_saved_scene() {
             number(&value[2]) as f32,
         )
     };
-    assert!(n(8, 0, "refined_depth_mm") > 10.0);
+    if !comparing_search {
+        assert!(n(8, 0, "refined_depth_mm") > 10.0);
+    }
     assert!(n(8, 1, "refined_depth_mm") < 2.0);
     assert!((wrist(15) - wrist(12)).truncate().length() > 5.0);
     assert!(wrist(20).z > wrist(15).z + 20.0);
@@ -282,6 +326,7 @@ fn landmark_forearm_stop_on_saved_scene() {
         }
     }
     let record = json!({"project":path,"mark_count":mark_count,"patch_triangles":patch_count,
+        "search_region_faces":search_faces,"identical_final_meshes_checked":comparing_search,
         "forearm_probes":probe_count,"setup_models_ms":setup_ms,"torso_faces":metric.torso_faces.len(),
         "forearm_faces":metric.arm_faces.len(),"unit_scale_mm":units,
         "axes":[side.to_array(),up.to_array(),front.to_array()],"frames":report});

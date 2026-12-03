@@ -11,6 +11,7 @@ mod anatomy_graph;
 mod anatomy_landmarks;
 mod anatomy_project;
 mod bone_edit;
+mod contact_search;
 mod forearm_stop;
 #[cfg(test)]
 mod forearm_stop_audit;
@@ -148,6 +149,7 @@ impl ContactQuality {
 }
 
 pub(crate) struct BodyContact {
+    search: Option<contact_search::ContactSearch>,
     chest_pressure: f32,
     repulsion: f32,
 
@@ -271,6 +273,7 @@ impl BodyContact {
             contact_mobility[i] = 0.12 + 0.88 * soft.clamp(0.0, 1.0);
         }
         Self {
+            search: None,
             chest_pressure: 1.0,
             repulsion: 0.2,
 
@@ -300,6 +303,8 @@ impl BodyContact {
         if self.triangles.is_empty() || self.receivers.is_empty() {
             return;
         }
+        #[cfg(test)]
+        let pair_search = crate::contact_profile::stage("pressure_pairs");
         const CELL: f32 = 0.12;
         const LIMIT: f32 = 0.085;
         let key = |p: Vec3| (p / CELL).floor().as_ivec3();
@@ -431,9 +436,13 @@ impl BodyContact {
                 }
             }
         }
+        #[cfg(test)]
+        drop(pair_search);
         if !depths.iter().any(|&d| d > 0.0) {
             return;
         }
+        #[cfg(test)]
+        let _pressure = crate::contact_profile::stage("pressure_deform");
         let reference = (self.relax_chest
             && self
                 .receivers
@@ -570,18 +579,23 @@ impl BodyContact {
         points: &[Vec3],
         mut visit: impl FnMut([usize; 3], [usize; 3]) -> bool,
     ) -> bool {
+        #[cfg(test)]
+        let _pairs = crate::contact_profile::stage("crossing_pairs");
         use std::collections::HashMap;
         if self.chest_faces.is_empty() {
             return false;
         }
         let cell = |p: Vec3| (p / 0.10).floor().as_ivec3();
         let mut cells = HashMap::<_, Vec<usize>>::new();
-        let bounds = |tri: [usize; 3]| {
-            let [a, b, c] = tri.map(|v| points[v]);
-            (cell(a.min(b).min(c)), cell(a.max(b).max(c)))
-        };
+        let search = self.search.as_ref().and_then(|hint| {
+            hint.prepare(&self.chest_faces, points).map(|prepared| (hint, prepared))
+        });
         for (index, &tri) in self.chest_faces.iter().enumerate() {
-            let (lo, hi) = bounds(tri);
+            let bounds = search.as_ref().map_or_else(
+                || contact_search::Bounds::triangle(tri.map(|v| points[v])),
+                |(_, prepared)| prepared.bounds[index],
+            );
+            let (lo, hi) = (cell(bounds.min), cell(bounds.max));
             for x in lo.x..=hi.x {
                 for y in lo.y..=hi.y {
                     for z in lo.z..=hi.z {
@@ -592,8 +606,14 @@ impl BodyContact {
         }
         let mut visited = vec![usize::MAX; self.chest_faces.len()];
         for (limb_index, &limb) in self.triangles.iter().enumerate() {
-            let (lo, hi) = bounds(limb);
             let a = limb.map(|v| points[v]);
+            let bounds = contact_search::Bounds::triangle(a);
+            let (lo, hi) = (cell(bounds.min), cell(bounds.max));
+            let filtered = search.as_ref().filter(|_| a.iter().all(|point| point.is_finite()))
+                .map(|(hint, prepared)| {
+                    let padded = bounds.padded(prepared.face_pad);
+                    (hint, prepared, padded, padded.overlaps(prepared.marked))
+                });
             let rest_center = limb.map(|v| surface.rest[v]).into_iter().sum::<Vec3>() / 3.0;
             for x in lo.x..=hi.x {
                 for y in lo.y..=hi.y {
@@ -607,8 +627,17 @@ impl BodyContact {
                             }
                             visited[index] = limb_index;
                             let chest = self.chest_faces[index];
-                            let other =
-                                chest.map(|v| surface.rest[v]).into_iter().sum::<Vec3>() / 3.0;
+                            let other = if let Some((hint, prepared, bounds, reaches_region)) = filtered {
+                                // Keep the original cell visitation and pair order. The
+                                // mark-derived region prunes only its own faces, and
+                                // every face outside is still checked by its actual bounds.
+                                if hint.rejects(index, reaches_region) || !bounds.overlaps(prepared.bounds[index]) {
+                                    continue;
+                                }
+                                hint.rest_centers[index]
+                            } else {
+                                chest.map(|v| surface.rest[v]).into_iter().sum::<Vec3>() / 3.0
+                            };
                             // KTF-BUG KTF-001: rest proximity alone does not imply adjacency.
                             if other.distance_squared(rest_center) < 0.055_f32.powi(2)
                                 && limb.iter().any(|&a| {
@@ -716,6 +745,8 @@ impl BodyContact {
                     &self.contact_mobility,
                 );
             }
+            #[cfg(test)]
+            crate::contact_profile::snapshot("sweep", points);
             if self.crossings(surface, points, |_, _| true) {
                 self.separate_chest(surface, points);
             }
@@ -732,6 +763,8 @@ impl BodyContact {
     }
 
     fn separate_chest(&self, surface: &Surface, points: &mut [Vec3]) {
+        #[cfg(test)]
+        let _fallback = crate::contact_profile::stage("recovery_total");
         self.contact_quality.set(ContactQuality::default());
         if self.repulsion == 0.0 {
             return;
@@ -870,6 +903,8 @@ impl BodyContact {
                 }
                 return;
             }
+            #[cfg(test)]
+            let _deform = crate::contact_profile::stage("recovery_deform");
             for (&[a, b], &limit) in self.contact_edges.iter().zip(&limits) {
                 quality.strain_excess = quality
                     .strain_excess
@@ -945,6 +980,8 @@ impl BodyContact {
     }
 
     fn smooth_contact(&self, surface: &Surface, base: &[Vec3], points: &mut [Vec3]) {
+        #[cfg(test)]
+        let smoothing = crate::contact_profile::stage("smooth_deform");
         let original: Vec<_> = points.iter().zip(base).map(|(&p, &b)| p - b).collect();
         let mut field = original.clone();
         let mut next = field.clone();
@@ -966,6 +1003,8 @@ impl BodyContact {
         // only reduce the step on that face and its contact partner.
         let mut blend = vec![1.0_f32; points.len()];
         let mut blocked = vec![false; points.len()];
+        #[cfg(test)]
+        drop(smoothing);
         for _ in 0..12 {
             for i in 0..points.len() {
                 next[i] = points[i] + (field[i] - original[i]) * blend[i];
@@ -1127,6 +1166,22 @@ impl Model {
         }
     }
 
+    fn configure_contact_search(&mut self, points: &[anatomy_project::MarkedSurfacePoint], enabled: bool) {
+        if !enabled || points.len() < 3 {
+            self.leg_contact.search = None;
+        } else if self.leg_contact.search.as_ref().is_none_or(|search| !search.matches(points)) {
+            let separate_patch = self.forearm_stop.is_none()
+                .then(|| forearm_stop::ForearmStop::new(self, points)).flatten();
+            let patch = self.forearm_stop.as_ref().or(separate_patch.as_ref());
+            self.leg_contact.search = patch.and_then(|patch| contact_search::ContactSearch::new(
+                &self.leg_contact.chest_faces,
+                patch.patch_faces(),
+                points,
+                &self.surface.rest,
+            ));
+        }
+    }
+
     fn skinning_only(&mut self, girdle: bool, positions: &mut Vec<Vec3>) {
         let offsets = girdle
             .then(|| self.rig.shoulder_girdle_offsets(self.arms, &self.offsets))
@@ -1222,6 +1277,8 @@ impl Model {
         self.add_pose_drivers(output);
     }
     fn base_body(&mut self) -> Vec<Vec3> {
+        #[cfg(test)]
+        let prepare = crate::contact_profile::stage("pose_prepare");
         let girdle = self.rig.shoulder_girdle_offsets(self.arms, &self.offsets);
         let requested = girdle.as_deref().unwrap_or(&self.offsets);
         let mut before = self.rig.evaluate(None, 0.0, requested);
@@ -1267,6 +1324,11 @@ impl Model {
             limited
         } else { offsets };
         self.gravity.apply(&mut before);
+        #[cfg(test)]
+        {
+            drop(prepare);
+            crate::contact_profile::snapshot("posed", &before);
+        }
         let mut p = before.clone();
         self.leg_contact.apply(&self.surface, &mut p);
         // Read load from the posed mesh and the contact displacement field.
@@ -1318,6 +1380,8 @@ impl Model {
 
     fn resolve_pose(&mut self) -> Vec<Vec3> {
         let mut positions = self.surface_with_drivers();
+        #[cfg(test)]
+        crate::contact_profile::snapshot("pressure", &positions);
         let active = self.contact_pose_active();
         self.leg_contact
             .advance_imported(&self.surface, &mut positions, active);
@@ -2274,6 +2338,36 @@ impl eframe::App for Viewer {
 mod tests {
     use super::*;
     use crate::motion::JointRole;
+
+    #[test]
+    fn contact_search_keeps_crossings_outside_the_marked_region() {
+        let (rig, imported) = ImportedRig::motion_sample().unwrap();
+        let mut contact = BodyContact::new(&rig, &imported);
+        let points = [
+            Vec3::ZERO, Vec3::X, Vec3::Y,
+            Vec3::new(0.2, 0.2, -0.5), Vec3::new(0.2, 0.2, 0.5), Vec3::new(0.45, 0.2, 0.1),
+        ];
+        let points: Vec<_> = points.into_iter().chain(points.map(|p| p + Vec3::X * 10.0)).collect();
+        let surface = Surface { rest: points.clone(), quads: Vec::new(), body_faces: Vec::new() };
+        contact.chest_faces = vec![[0, 1, 2], [6, 7, 8]];
+        contact.triangles = vec![[3, 4, 5], [9, 10, 11]];
+        contact.contact_edges.clear();
+        let pairs = |contact: &BodyContact| {
+            let mut found = Vec::new();
+            contact.crossings(&surface, &points, |a, b| {
+                found.push((a, b));
+                false
+            });
+            found
+        };
+        let expected = vec![([3, 4, 5], [0, 1, 2]), ([9, 10, 11], [6, 7, 8])];
+        assert_eq!(pairs(&contact), expected);
+        contact.search = contact_search::ContactSearch::new(
+            &contact.chest_faces, &[[0, 1, 2]], &[], &surface.rest,
+        );
+        assert!(contact.search.is_some());
+        assert_eq!(pairs(&contact), expected);
+    }
 
     #[test]
     fn crossing_depth_uses_the_wound_face_and_rejects_outside_plane_hits() {

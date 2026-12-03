@@ -95,6 +95,7 @@ impl Editor {
             |m| Components {
                 contact: true,
                 forearm_stop: false,
+                contact_search_hint: false,
                 folds: m.skin.is_some(),
                 preserve_volume: m.rig.preserve_volume,
                 shoulder_assist: true,
@@ -750,6 +751,7 @@ impl Editor {
         tool: &mut TouchTool,
         functional_available: bool,
         stop_marks: Option<usize>,
+        search_faces: Option<usize>,
     ) {
         let c = &mut self.doc.current_mut().components;
         let before = *c;
@@ -767,6 +769,20 @@ impl Editor {
                 ui.weak(format!("Опорных точек передней границы: {marks}"));
             } else {
                 ui.weak("Нет подходящей разметки передней поверхности туловища.");
+            }
+        }
+        let search_supported = c.contact && !crate::ipc_contact::enabled();
+        ui.add_enabled(
+            search_supported,
+            egui::Checkbox::new(&mut c.contact_search_hint, "Локальный поиск контакта (эксп.)"),
+        )
+        .on_hover_text("Ускоряет поиск пересечений по разметке. Контакт вне размеченной области сохраняется.")
+        .on_disabled_hover_text("Доступен со штатным контактом без IPC.");
+        if c.contact_search_hint && search_supported {
+            if let Some(faces) = search_faces {
+                ui.weak(format!("Граней в области поиска по разметке: {faces}"));
+            } else {
+                ui.weak("Подходящей разметки нет. Используется обычный поиск.");
             }
         }
         ui.checkbox(&mut c.folds, "Складки");
@@ -976,6 +992,10 @@ impl Model {
             points,
             components.contact && components.forearm_stop && !crate::ipc_contact::enabled()
                 && components.functional_strength.unwrap_or(0.0) == 0.0,
+        );
+        self.configure_contact_search(
+            points,
+            components.contact && components.contact_search_hint && !crate::ipc_contact::enabled(),
         );
     }
 }
@@ -1390,6 +1410,7 @@ impl Viewer {
                                         &mut self.tool,
                                         model.rig.functional_girdle_strength().is_some(),
                                         model.forearm_stop.as_ref().map(|stop| stop.marks),
+                                        model.leg_contact.search.as_ref().map(|search| search.marked_faces),
                                     );
                                     if editor.components().contact
                                         && self.tool == TouchTool::Driver

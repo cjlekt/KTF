@@ -505,6 +505,8 @@ pub(crate) fn solve_imported_sweep(
     if start.len() != end.len() || start == end || chest.is_empty() || limb.is_empty() {
         return 0;
     }
+    #[cfg(test)]
+    let pairs = crate::contact_profile::stage("ccd_pairs");
     let cell = |p: Vec3| (p / 0.20).floor().as_ivec3();
     let mut contacts = Vec::new();
     for (source, target) in [(chest, limb), (limb, chest)] {
@@ -562,9 +564,13 @@ pub(crate) fn solve_imported_sweep(
             contacts.extend(earliest.map(|(_, pair)| pair));
         }
     }
+    #[cfg(test)]
+    drop(pairs);
     if contacts.is_empty() {
         return 0;
     }
+    #[cfg(test)]
+    let _deformation = crate::contact_profile::stage("ccd_deform");
     let lengths: Vec<_> = edges
         .iter()
         .map(|&edge| (edge, end[edge[0]].distance(end[edge[1]])))
@@ -592,6 +598,8 @@ pub fn solve_imported_contact(
     if strength <= 0.0 || chest_faces.is_empty() || limb_faces.is_empty() {
         return 0;
     }
+    #[cfg(test)]
+    let setup = crate::contact_profile::stage("discrete_setup");
     let mut mass = vec![0.0; points.len()];
     let mut edges = BTreeSet::new();
     for (faces, mobility) in [(chest_faces, 1.0), (limb_faces, 1.0 / 3.0)] {
@@ -609,6 +617,8 @@ pub fn solve_imported_contact(
         .collect();
     let chest_patch = ShellPatch::new(chest_faces.to_vec());
     let limb_patch = ShellPatch::new(limb_faces.to_vec());
+    #[cfg(test)]
+    drop(setup);
     let mut reactions = 0;
     for _ in 0..3 {
         let mut contacts = imported_pairs(rest, points, chest_faces, limb_faces);
@@ -622,6 +632,8 @@ pub fn solve_imported_contact(
         if contacts.is_empty() {
             break;
         }
+        #[cfg(test)]
+        let _deformation = crate::contact_profile::stage("discrete_deform");
         let mut edge_lambda = vec![0.0; lengths.len()];
         let mut contact_lambda = vec![0.0; contacts.len()];
         for _ in 0..10 {
@@ -646,6 +658,8 @@ fn imported_edge_pairs(
     chest: &ShellPatch,
     limb: &ShellPatch,
 ) -> Vec<SoftContact> {
+    #[cfg(test)]
+    let _pairs = crate::contact_profile::stage("discrete_edge_pairs");
     use std::collections::HashMap;
     const CLEARANCE: f32 = SoftContact::CLEARANCE;
     let key = |p: Vec3| (p / 0.04).floor().as_ivec3();
@@ -704,6 +718,8 @@ fn imported_pairs(
     chest: &[[usize; 3]],
     limb: &[[usize; 3]],
 ) -> Vec<SoftContact> {
+    #[cfg(test)]
+    let _pairs = crate::contact_profile::stage("discrete_face_pairs");
     use std::collections::HashMap;
     const SEARCH: f32 = 0.045;
     let key = |p: Vec3| (p / 0.10).floor().as_ivec3();

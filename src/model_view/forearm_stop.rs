@@ -41,6 +41,10 @@ pub(super) struct StopStats {
 }
 
 impl ForearmStop {
+    pub(super) fn patch_faces(&self) -> &[[usize; 3]] {
+        &self.patch
+    }
+
     #[cfg(test)]
     pub(super) fn axes_for_audit(&self) -> [Vec3; 3] {
         self.bind_axes

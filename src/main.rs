@@ -2,6 +2,8 @@ mod app;
 mod body_mesh;
 mod bone_lab;
 mod camera;
+#[cfg(test)]
+mod contact_profile;
 mod core;
 mod data;
 mod dynamic_normals;
