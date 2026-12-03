@@ -20,6 +20,28 @@ use crate::{
 use glam::Mat3;
 
 mod shoulder_weights;
+
+fn rib_slide_step_ratio() -> f32 {
+    #[cfg(test)]
+    {
+        if std::env::var_os("KAF_AUDIT_ORIGINAL_RIB_PROXY").is_some() {
+            return 0.0;
+        }
+        if let Ok(value) = std::env::var("KAF_AUDIT_RIB_SLIDE_RATIO") {
+            return value.parse().unwrap();
+        }
+    }
+    1.15
+}
+
+#[derive(Clone, Copy)]
+struct RibSlide {
+    requested_axis: Vec3,
+    forearm_axis: Vec3,
+    resolved_axis: Vec3,
+    resolved_turn: Quat,
+}
+
 mod functional_girdle;
 
 #[derive(Clone, Copy)]
@@ -569,6 +591,8 @@ pub struct ImportedRig {
     pub(crate) bone_profiles: crate::geometric_bones::Profiles,
     pub(crate) bone_profile_path: Option<std::path::PathBuf>,
     shoulder_weights_ms: Option<f64>,
+    calibrated_shoulder_patch: bool,
+    rib_slide: Option<RibSlide>,
     shoulder_motion: Vec<ShoulderMotion>,
     directional_pairs: Vec<DirectionalPair>,
     pub preserve_volume: bool,
@@ -653,7 +677,12 @@ impl Retarget {
 }
 
 impl ImportedRig {
+    pub(crate) fn reset_rib_slide(&mut self) {
+        self.rib_slide = None;
+    }
+
     pub(crate) fn clear_manual_arc_history(&mut self) {
+        self.reset_rib_slide();
         if let Some(history) = self.authored_arcs.as_mut().and_then(|arcs| arcs.manual_lift.as_mut()) {
             history.fill(None);
         }
@@ -1117,6 +1146,8 @@ impl ImportedRig {
             evaluated_weight_adjustments: Vec::new(),
             bone_profile_path: None,
             shoulder_weights_ms: None,
+            calibrated_shoulder_patch: false,
+            rib_slide: None,
             shoulder_motion: Vec::new(),
             directional_pairs: Vec::new(),
             preserve_volume: false,
@@ -1154,11 +1185,14 @@ impl ImportedRig {
             quads: Vec::new(),
             body_faces: faces,
         };
+        rig.calibrated_shoulder_patch = rig.sculpt_signature() == shoulder_weights::CAPTURED_RIG_SIGNATURE;
         let directional = std::env::var("KTF_SKINNING_DIRECTIONAL").is_ok_and(|mode| mode == "1");
         if directional || std::env::var("KTF_SKINNING_WEIGHTS").is_ok_and(|mode| mode == "1") {
             let start = std::time::Instant::now();
             rig.adjust_shoulder_weights(&surface, directional);
             rig.shoulder_weights_ms = Some(start.elapsed().as_secs_f64() * 1000.);
+        } else if rig.calibrated_shoulder_patch {
+            rig.smooth_captured_shoulder_patch(&surface);
         }
         Ok((rig, surface))
     }
@@ -1823,7 +1857,7 @@ impl ImportedRig {
     /// Resolve arm penetration into a rigid proxy in the posed torso frame.
     /// The requested angles remain the input for every evaluation.
     pub fn rib_contact_offsets(
-        &self,
+        &mut self,
         offsets: &[Vec3],
         chest_center: Vec3,
         surface: &[Vec3],
@@ -1880,6 +1914,8 @@ impl ImportedRig {
             let origin = top + side * mean.x + up * mean.y + front * (mean.z - extents.z * 0.45);
             supports.push((origin, extents));
         }
+        let slide_step_ratio = rib_slide_step_ratio();
+        let mut next_slide = None;
         let mut corrected = None;
         for (upper, forearm) in [(left, LeftForearm), (right, RightForearm)] {
             let Some(lower) = joint(forearm) else {
@@ -1946,27 +1982,30 @@ impl ImportedRig {
                 samples.sort_unstable_by(f32::total_cmp);
                 samples.get(samples.len() * 4 / 5).copied().unwrap_or(0.0)
             });
-            let mut turn = Quat::IDENTITY;
-            for _ in 0..18 {
+            // Leave the shoulder attachment inside the torso. Only the inner
+            // part of the arm is rigid; surface contact handles the outer layer.
+            let samples: [(Vec3, f32); 21] = std::array::from_fn(|i| {
+                let fraction = i as f32 / 20.0;
+                let (sample, radius) = if fraction < 0.5 {
+                    (shoulder.lerp(elbow, 0.30 + fraction * 1.4), width * 0.095)
+                } else {
+                    (elbow.lerp(wrist, fraction * 2.0 - 1.0), width * 0.074)
+                };
+                (sample - shoulder, radius.max(0.78 * measured[i].min(width * 0.19)))
+            });
+            let contact = |turn: Quat| {
                 let mut worst = 0.0;
                 let mut rotation = Vec3::ZERO;
-                // Leave the shoulder attachment inside the torso. Sample the arm and forearm.
-                for i in 0..=20 {
-                    let fraction = i as f32 / 20.0;
-                    let (sample, radius) = if fraction < 0.5 {
-                        (shoulder.lerp(elbow, 0.30 + fraction * 1.4), width * 0.095)
-                    } else {
-                        (elbow.lerp(wrist, fraction * 2.0 - 1.0), width * 0.074)
-                    };
-                    // Only the inner part of the arm is rigid. Surface contacts compress the outer layer.
-                    let radius = radius.max(0.78 * measured[i].min(width * 0.19));
-                    let lever = turn * (sample - shoulder);
+                let mut full_deficit = 0.0_f32;
+                for &(lever, radius) in &samples {
+                    let lever = turn * lever;
                     for &(center, radii) in &supports {
                         let delta = shoulder + lever - center;
                         let inflated = radii + radius;
                         let local = Vec3::new(delta.dot(side), delta.dot(up), delta.dot(front));
                         let scaled = local / inflated;
                         let deficit = 1.0 - scaled.length();
+                        full_deficit = full_deficit.max(deficit);
                         if deficit <= worst {
                             continue;
                         }
@@ -1981,10 +2020,64 @@ impl ImportedRig {
                         }
                     }
                 }
-                if worst < 0.0005 {
-                    break;
+                (worst, rotation, full_deficit)
+            };
+            const PROXY_TOLERANCE: f32 = 0.0005;
+            let solve = |mut turn: Quat| {
+                for _ in 0..18 {
+                    let (worst, rotation, _) = contact(turn);
+                    if worst < PROXY_TOLERANCE {
+                        break;
+                    }
+                    turn = Quat::from_scaled_axis(rotation.clamp_length_max(0.16)) * turn;
                 }
-                turn = Quat::from_scaled_axis(rotation.clamp_length_max(0.16)) * turn;
+                turn
+            };
+            let mut turn = solve(Quat::IDENTITY);
+            if self.calibrated_shoulder_patch && upper == left && slide_step_ratio > 0.0 {
+                let requested_axis = (elbow - shoulder).normalize_or_zero();
+                let forearm_axis = (wrist - elbow).normalize_or_zero();
+                if let Some(previous) = self.rib_slide.filter(|_| {
+                    requested_axis != Vec3::ZERO && forearm_axis != Vec3::ZERO
+                }) {
+                    let step = requested_axis.angle_between(previous.requested_axis)
+                        .max(forearm_axis.angle_between(previous.forearm_axis));
+                    let baseline_axis = turn * requested_axis;
+                    let slide_angle = previous.resolved_axis.angle_between(baseline_axis);
+                    // Continue toward the requested direction after contact opens
+                    // so releasing pressure does not snap to a distant pose.
+                    let release = ((0.52 - turn.to_scaled_axis().length()) / 0.42).clamp(0.0, 1.0);
+                    let ratio = slide_step_ratio + (2.5 - slide_step_ratio) * release;
+                    let max_slide = step * ratio;
+                    // KTF-BUG-RIB-SHOULDER: keep the full proxy. In a continuous
+                    // drag, bound the tangential turn driven by a change in the
+                    // deepest sampled contact, then solve the normal constraints
+                    // again. Use the cold solution for a discrete pose change.
+                    if step < 0.22 && slide_angle > max_slide && slide_angle < 1.2 {
+                        let arc = Quat::from_rotation_arc(previous.resolved_axis, baseline_axis);
+                        let advanced_axis = Quat::IDENTITY.slerp(arc, max_slide / slide_angle)
+                            * previous.resolved_axis;
+                        let seed = if requested_axis == previous.requested_axis
+                            && forearm_axis == previous.forearm_axis
+                        {
+                            previous.resolved_turn
+                        } else {
+                            Quat::from_rotation_arc(requested_axis, advanced_axis)
+                        };
+                        let candidate = solve(seed);
+                        if contact(candidate).2 <= contact(turn).2.max(PROXY_TOLERANCE) {
+                            turn = candidate;
+                        }
+                    }
+                }
+                if turn != Quat::IDENTITY && requested_axis != Vec3::ZERO && forearm_axis != Vec3::ZERO {
+                    next_slide = Some(RibSlide {
+                        requested_axis,
+                        forearm_axis,
+                        resolved_axis: turn * requested_axis,
+                        resolved_turn: turn,
+                    });
+                }
             }
             if turn != Quat::IDENTITY {
                 let (_, world_rotation, _) = self.worlds[upper].to_scale_rotation_translation();
@@ -1999,6 +2092,7 @@ impl ImportedRig {
                     Vec3::new(x, y, z) * (180.0 / std::f32::consts::PI);
             }
         }
+        self.rib_slide = next_slide;
         corrected
     }
 

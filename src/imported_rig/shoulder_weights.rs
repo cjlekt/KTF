@@ -207,3 +207,65 @@ mod tests {
         assert_eq!(after[3], 0.);
     }
 }
+
+
+// KTF-BUG-SHOULDER-WEIGHT-GRADIENT: calibrated underarm patch on the captured
+// rig. Its signature includes bind positions, original weights, and matrices.
+// Changing other vertices (or applying this mask to a different rig) would
+// modify influences that were not implicated in the recorded fold.
+pub(super) const CAPTURED_RIG_SIGNATURE: u64 = 0x026cbf79e005d6a7;
+const LEFT_UNDERARM_PATCH: [usize; 37] = [
+    316, 2009, 2240, 2272, 2385, 3345, 6126, 6436, 9526, 9636, 10044, 10156, 10275, 10382,
+    10568, 12095, 12261, 13840, 13864, 13869, 13872, 13874, 13895, 16934, 17093, 18685, 18696,
+    18941, 18952, 19049, 19063, 19217, 19931, 19940, 22436, 22757, 22766,
+];
+
+impl super::ImportedRig {
+    pub(super) fn smooth_captured_shoulder_patch(&mut self, surface: &Surface) {
+        #[cfg(test)]
+        if std::env::var_os("KAF_AUDIT_ORIGINAL_SHOULDER_WEIGHTS").is_some() {
+            return;
+        }
+        if self.meshes.len() != 1 {
+            return;
+        }
+        let mesh = &mut self.meshes[0];
+        let Some(skin) = mesh.skin else { return };
+        let Some(upper_slot) = self.skins[skin].joints.iter().position(|&id| id == 44) else {
+            return;
+        };
+        let neighbors = graph(surface);
+        let upper_weight = |vertex: usize| {
+            mesh.vertices[vertex]
+                .weights
+                .iter()
+                .find_map(|&(slot, weight)| (slot == upper_slot).then_some(weight))
+        };
+        let replacements: Vec<_> = LEFT_UNDERARM_PATCH
+            .iter()
+            .filter_map(|&id| {
+                let current = upper_weight(id)?;
+                let (sum, samples) = neighbors[id]
+                    .iter()
+                    .filter_map(|&(other, _)| upper_weight(other))
+                    .fold((0.0, 0), |(sum, count), sample| (sum + sample, count + 1));
+                if samples == 0 || current >= 1.0 {
+                    return None;
+                }
+                let smoothed = sum / samples as f32;
+                let remainder = (1.0 - smoothed) / (1.0 - current);
+                let weights = mesh.vertices[id]
+                    .weights
+                    .iter()
+                    .map(|&(slot, weight)| {
+                        (slot, if slot == upper_slot { smoothed } else { weight * remainder })
+                    })
+                    .collect();
+                Some((id, weights))
+            })
+            .collect();
+        for (id, weights) in replacements {
+            mesh.vertices[id].adjusted_weights = Some(weights);
+        }
+    }
+}

@@ -15,6 +15,8 @@ mod contact_search;
 mod forearm_stop;
 #[cfg(test)]
 mod forearm_stop_audit;
+#[cfg(test)]
+mod shoulder_fold_validation;
 mod skeleton_display;
 mod workspace;
 use workspace::{Layout, Workspace};
@@ -1292,25 +1294,28 @@ impl Model {
             center += p * w;
             weight += w;
         }
-        let corrected = (weight > 0.0
-            && self
-                .arms
-                .iter()
-                .flatten()
-                .any(|&i| self.offsets[i].length_squared() > 1e-8))
-        .then(|| {
+        let arm_is_posed = self
+            .arms
+            .iter()
+            .flatten()
+            .any(|&i| self.offsets[i].length_squared() > 1e-8);
+        let corrected = if weight > 0.0 && arm_is_posed {
             self.rig.rib_contact_offsets(
                 requested,
                 center / weight,
                 &before,
                 &self.leg_contact.chest,
             )
-        })
-        .flatten();
+        } else {
+            self.rig.reset_rib_slide();
+            None
+        };
         let offsets = corrected.as_deref().unwrap_or(requested);
         if corrected.is_some() {
             before = self.rig.evaluate(None, 0.0, offsets);
         }
+        #[cfg(test)]
+        crate::contact_profile::snapshot("stock_bones", &before);
         let limited = self.forearm_stop.as_mut()
             .and_then(|stop| stop.constrain(&self.rig, &before, offsets));
         let offsets = if let Some(limited) = &limited {
@@ -1323,6 +1328,8 @@ impl Model {
             }
             limited
         } else { offsets };
+        #[cfg(test)]
+        crate::contact_profile::snapshot("after_bones", &before);
         self.gravity.apply(&mut before);
         #[cfg(test)]
         {

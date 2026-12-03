@@ -9,14 +9,14 @@ use super::{
 };
 use crate::surface_snap::Index;
 
-struct Measurement {
+pub(super) struct Measurement {
     torso_faces: Vec<Box<[usize]>>,
-    arm_faces: Vec<[usize; 3]>,
+    pub(super) arm_faces: Vec<[usize; 3]>,
     axis: Vec3,
 }
 
 impl Measurement {
-    fn new(model: &Model, axis: Vec3, forearm: usize) -> Self {
+    pub(super) fn new(model: &Model, axis: Vec3, forearm: usize) -> Self {
         let (moving, _) = model.rig.body_contact_groups(&model.surface.rest);
         let weights = model.rig.joint_weights(forearm);
         let map = model.rig.retarget();
@@ -63,7 +63,7 @@ impl Measurement {
         }
     }
 
-    fn depth(&self, points: &[Vec3], units: f32, refine: bool) -> (f32, Option<f32>) {
+    pub(super) fn depth(&self, points: &[Vec3], units: f32, refine: bool) -> (f32, Option<f32>) {
         let torso = Index::new(&Surface {
             rest: points.to_vec(),
             body_faces: self.torso_faces.clone(),
