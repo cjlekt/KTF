@@ -349,8 +349,9 @@ impl Editor {
             ordinary: false,
             polygonal: true,
             in_front: true,
-            opacity: 0.6,
+            opacity: 1.0,
             faces: true,
+            vertices: false,
             ..Settings::default()
         }
     }
@@ -363,7 +364,6 @@ impl Editor {
         self.display.edges = true;
         self.display.in_front = true;
         self.display.isolate = false;
-        self.display.opacity = self.display.opacity.min(0.75);
     }
 
     pub(super) fn upload(&self, renderer: &eframe::egui_wgpu::RenderState) {
@@ -1159,14 +1159,14 @@ impl Editor {
                 let color = if active {
                     skeleton_display::ACTIVE
                 } else {
-                    Color32::GOLD
+                    Color32::from_rgb(177, 155, 108)
                 };
                 if display.faces {
                     for &ids in &part.bone.triangles {
                         let color = if ids.iter().all(|&id| self.is_selected(index, id)) {
                             Color32::from_rgba_unmultiplied(89, 205, 190, 105)
                         } else {
-                            Color32::from_rgba_unmultiplied(89, 205, 190, 58)
+                            Color32::from_rgba_unmultiplied(177, 155, 108, 48)
                         };
                         overlay.face(ids.map(|i| part.points[i]), color);
                     }
