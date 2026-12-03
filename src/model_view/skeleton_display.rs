@@ -59,6 +59,11 @@ impl Settings {
 
 pub(super) const ACTIVE: Color32 = Color32::from_rgb(89, 245, 204);
 pub(super) const JOINT: Color32 = Color32::from_rgb(137, 191, 251);
+pub(super) const AXIS_STYLES: [(&str, Color32); 3] = [
+    ("X", Color32::from_rgb(240, 98, 103)),
+    ("Y", Color32::from_rgb(109, 210, 115)),
+    ("Z", Color32::from_rgb(99, 155, 255)),
+];
 
 pub(super) fn visible(eye: Vec3, point: Vec3, depth: Option<&Index>) -> bool {
     let displacement = point - eye;
@@ -175,11 +180,7 @@ impl<'a> Overlay<'a> {
     }
 
     pub(super) fn axes(&self, [point, x, y, z]: [Vec3; 4], length: f32) {
-        for (dir, axis, color) in [
-            (x, "X", Color32::LIGHT_RED),
-            (y, "Y", Color32::LIGHT_GREEN),
-            (z, "Z", Color32::LIGHT_BLUE),
-        ] {
+        for (dir, (axis, color)) in [x, y, z].into_iter().zip(AXIS_STYLES) {
             let end = point + dir * length;
             self.line(point, end, 1.4, color);
             self.label(end, axis, color);

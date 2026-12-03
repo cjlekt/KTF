@@ -4,11 +4,13 @@ use glam::Vec3;
 use super::{skeleton_display, BoneId, Editor, Model, SceneTool, TouchTool};
 use crate::{camera::Camera, render::TopologyDisplay};
 
-const AXES: [(&str, Color32); 3] = [
-    ("X", Color32::from_rgb(240, 98, 103)),
-    ("Y", Color32::from_rgb(109, 210, 115)),
-    ("Z", Color32::from_rgb(99, 155, 255)),
-];
+pub(super) fn active_axes(model: &Model, tool: SceneTool, bone: BoneId) -> [Vec3; 4] {
+    if tool == SceneTool::Translate {
+        model.rig.anatomy_parent_axes(bone)
+    } else {
+        model.rig.joint_axes(bone)
+    }
+}
 
 fn docks(rect: Rect) -> [Rect; 2] {
     let size = egui::vec2(98., 34.);
@@ -66,7 +68,9 @@ pub(super) fn hud(
     model: &Model,
     touch: &mut TouchTool,
 ) {
-    if let Some(&id) = editor.doc.selected.last() {
+    let active = editor.doc.selected.last().copied();
+    let tool = editor.scene_tool;
+    if let Some(id) = active {
         draw_gizmo(ui.painter(), editor, model, camera, rect, id);
     }
     let [tools, shading] = docks(rect);
@@ -176,33 +180,80 @@ pub(super) fn hud(
             ui.ctx().request_repaint();
         }
     }
-    if rect.width() >= 160. {
-        let c = rect.right_top() + egui::vec2(-40., 42.);
-        let matrix = camera.view_projection(rect.aspect_ratio());
-        let project_direction = |axis: Vec3| {
-            let direction = matrix * axis.extend(0.);
-            egui::vec2(direction.x * rect.aspect_ratio(), -direction.y)
-                * (21. / matrix.y_axis.truncate().length().max(0.001))
-        };
-        let projected = [Vec3::X, Vec3::Y, Vec3::Z].map(project_direction);
-        let largest = projected.iter().map(|p| p.length()).fold(1_f32, f32::max);
-        ui.painter()
-            .circle_filled(c, 26., Color32::from_rgb(29, 33, 41));
-        for ((label, color), offset) in AXES.into_iter().zip(projected) {
-            let tip = c + offset * (18. / largest);
-            ui.painter()
-                .line_segment([c, tip], Stroke::new(1.5_f32, color));
-            ui.painter().circle_filled(tip, 2.5, color);
-            ui.painter().text(
-                tip + (tip - c).normalized() * 7.,
-                egui::Align2::CENTER_CENTER,
-                label,
-                egui::FontId::proportional(11.),
-                color,
-            );
-        }
-        ui.painter().circle_filled(c, 2.1, Color32::from_gray(220));
+    if rect.width() < 160. {
+        return;
     }
+    let (frame, label) = match active {
+        Some(id) if tool == SceneTool::Translate => (active_axes(model, tool, id), "Оси родителя"),
+        Some(id) => (active_axes(model, tool, id), "Оси кости"),
+        None => ([camera.target, Vec3::X, Vec3::Y, Vec3::Z], "Мировые оси"),
+    };
+    compass(ui.painter(), camera, rect, frame, label);
+}
+
+fn axis_offsets(
+    camera: &Camera,
+    rect: Rect,
+    [pivot, x, y, z]: [Vec3; 4],
+    length: f32,
+) -> Option<[Vec2; 3]> {
+    let matrix = camera.view_projection(rect.aspect_ratio());
+    let project = |p| skeleton_display::screen(matrix, rect, p);
+    let origin = project(pivot)?;
+    Some(
+        [x, y, z].map(|axis| project(pivot + axis * length).map_or(Vec2::ZERO, |tip| tip - origin)),
+    )
+}
+
+fn compass(
+    painter: &Painter,
+    camera: &Camera,
+    rect: Rect,
+    mut frame: [Vec3; 4],
+    description: &str,
+) {
+    let projected = axis_offsets(camera, rect, frame, 0.24).unwrap_or_else(|| {
+        frame[0] = camera.target;
+        axis_offsets(camera, rect, frame, 0.24).unwrap_or_default()
+    });
+    let largest = projected
+        .iter()
+        .map(|p| p.length())
+        .fold(0.001_f32, f32::max);
+    let center = rect.right_top() + egui::vec2(-43., 39.);
+    painter.circle_filled(center, 26., Color32::from_rgb(29, 33, 41));
+    for (i, ((label, color), offset)) in skeleton_display::AXIS_STYLES
+        .into_iter()
+        .zip(projected)
+        .enumerate()
+    {
+        let line = offset * (18. / largest);
+        let tip = center + line;
+        if line.length() > 2.5 {
+            painter.line_segment([center, tip], Stroke::new(1.5_f32, color));
+            painter.circle_filled(tip, 2.5, color);
+        }
+        let label_pos = if line.length() > 2.5 {
+            tip + line.normalized() * 7.
+        } else {
+            center + [egui::vec2(8., 7.), egui::vec2(-8., 7.), egui::vec2(8., -7.)][i]
+        };
+        painter.text(
+            label_pos,
+            egui::Align2::CENTER_CENTER,
+            label,
+            egui::FontId::proportional(11.),
+            color,
+        );
+    }
+    painter.circle_filled(center, 2.1, Color32::from_gray(220));
+    painter.text(
+        center + egui::vec2(0., 29.),
+        egui::Align2::CENTER_TOP,
+        description,
+        egui::FontId::proportional(10.),
+        Color32::from_gray(165),
+    );
 }
 
 fn marks(
@@ -215,11 +266,7 @@ fn marks(
     if editor.scene_tool == SceneTool::Select {
         return Vec::new();
     }
-    let axes = if editor.scene_tool == SceneTool::Translate {
-        model.rig.anatomy_parent_axes(id)
-    } else {
-        model.rig.joint_axes(id)
-    };
+    let axes = active_axes(model, editor.scene_tool, id);
     let matrix = camera.view_projection(rect.aspect_ratio());
     let project = |p| skeleton_display::screen(matrix, rect, p);
     let pivot = axes[0];
@@ -289,7 +336,7 @@ fn draw_gizmo(
     id: BoneId,
 ) {
     for (i, points) in marks(editor, model, camera, rect, id) {
-        let (axis, color) = AXES[i];
+        let (axis, color) = skeleton_display::AXIS_STYLES[i];
         let tip = *points.last().unwrap();
         let wide = editor.drag.is_some_and(|(_, active, _)| active == i);
         painter.add(egui::Shape::line(

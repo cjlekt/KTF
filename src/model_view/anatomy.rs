@@ -1566,7 +1566,7 @@ pub(super) fn overlay(
                 view.label(a + Vec3::Y * 0.052, &editor.labels[&id], color);
             }
             if active == Some(id) && display.axes && editor.scene_tool == SceneTool::Select {
-                view.axes(model.rig.joint_axes(id), 0.24);
+                view.axes(scene::active_axes(model, editor.scene_tool, id), 0.24);
             }
         }
     }
