@@ -1,8 +1,10 @@
-use eframe::egui::{self, Color32, Painter, Pos2, Rect, Stroke, Vec2};
+use eframe::egui::{self, Color32, Painter, Pos2, Rect, Response, Stroke, Vec2};
 use glam::Vec3;
 
-use super::{skeleton_display, BoneId, Editor, Model, SceneTool, TouchTool};
-use crate::{camera::Camera, render::TopologyDisplay};
+use super::{skeleton_display, BoneId, Editor, Model, SceneTool, SurfacePoint, TouchTool};
+use crate::{
+    body_mesh::BodyMesh, camera::Camera, render::TopologyDisplay, surface_snap::Index,
+};
 
 pub(super) fn active_axes(model: &Model, tool: SceneTool, bone: BoneId) -> [Vec3; 4] {
     if tool == SceneTool::Translate {
@@ -13,10 +15,10 @@ pub(super) fn active_axes(model: &Model, tool: SceneTool, bone: BoneId) -> [Vec3
 }
 
 fn docks(rect: Rect) -> [Rect; 2] {
-    let size = egui::vec2(98., 34.);
+    let shading = egui::vec2(98., 34.);
     [
-        Rect::from_min_size(rect.left_top() + Vec2::splat(11.), size),
-        Rect::from_min_size(rect.right_bottom() - Vec2::splat(11.) - size, size),
+        Rect::from_min_size(rect.left_top() + Vec2::splat(11.), egui::vec2(128., 34.)),
+        Rect::from_min_size(rect.right_bottom() - Vec2::splat(11.) - shading, shading),
     ]
 }
 
@@ -96,6 +98,10 @@ pub(super) fn hud(
             SceneTool::Rotate,
             "Вращение. Потяните за цветное кольцо кости.",
         ),
+        (
+            SceneTool::SurfacePoints,
+            "Опорные точки. Щёлкните по поверхности или потяните за ромбик.",
+        ),
     ]
     .into_iter()
     .enumerate()
@@ -140,11 +146,16 @@ pub(super) fn hud(
                             stroke,
                         );
                     }
+                    SceneTool::SurfacePoints => {
+                        painter.add(egui::Shape::closed_line(diamond(c, 7.), stroke));
+                    }
                 }
             },
         ) {
             editor.scene_tool = tool;
+            editor.dragging_surface_point = false;
             *touch = TouchTool::Camera;
+            ui.ctx().request_repaint();
         }
     }
     for (i, (mode, label)) in [
@@ -189,6 +200,135 @@ pub(super) fn hud(
         None => ([camera.target, Vec3::X, Vec3::Y, Vec3::Z], "Мировые оси"),
     };
     compass(ui.painter(), camera, rect, frame, label);
+}
+
+fn diamond(center: Pos2, radius: f32) -> Vec<Pos2> {
+    [
+        egui::vec2(0., -radius),
+        egui::vec2(radius, 0.),
+        egui::vec2(0., radius),
+        egui::vec2(-radius, 0.),
+    ]
+    .map(|offset| center + offset)
+    .to_vec()
+}
+
+fn triangle(mesh: &BodyMesh, index: usize) -> Option<[Vec3; 3]> {
+    let indices = mesh.indices.chunks_exact(3).nth(index)?;
+    Some([0, 1, 2].map(|i| Vec3::from(mesh.vertices[indices[i] as usize].position)))
+}
+
+fn surface_point_at(
+    mesh: &BodyMesh,
+    depth: &Index,
+    camera: &Camera,
+    rect: Rect,
+    cursor: Pos2,
+) -> Option<SurfacePoint> {
+    let uv = (cursor - rect.min) / rect.size();
+    let (origin, ray) = camera.picking_ray(glam::Vec2::new(uv.x, uv.y), rect.aspect_ratio());
+    let hit = depth.ray(origin, ray, 50.0, None)?;
+    let [a, b, c] = triangle(mesh, hit.face)?;
+    let (_, weights) = crate::physics::ray_triangle(origin - ray * 1e-6, ray, a, b, c)?;
+    Some(SurfacePoint {
+        triangle: hit.face,
+        barycentric: weights.to_array(),
+    })
+}
+
+pub(super) fn surface_points(
+    ui: &egui::Ui,
+    response: &Response,
+    editor: &mut Editor,
+    mesh: &BodyMesh,
+    camera: &Camera,
+    depth: &Index,
+) {
+    let rect = response.rect;
+    let view = skeleton_display::Overlay::new(ui, rect, camera, Some(depth));
+    let project = |point: SurfacePoint| {
+        // KTF-DESIGN: the same render triangle is sampled after each mesh update.
+        // The stored weights never depend on the pose or the camera.
+        let [a, b, c] = triangle(mesh, point.triangle)?;
+        let [u, v, w] = point.barycentric;
+        view.pick_point(a * u + b * v + c * w)
+            .filter(|&p| rect.contains(p))
+    };
+    if editor.surface_points_active() {
+        let primary = egui::PointerButton::Primary;
+        let in_scene = |p| rect.contains(p) && !over_dock(rect, p);
+        let cursor = response.interact_pointer_pos().filter(|&p| in_scene(p));
+        let nearest = |p: Pos2| {
+            editor
+                .doc
+                .surface_points
+                .iter()
+                .enumerate()
+                .filter_map(|(i, &point)| Some((i, project(point)?.distance_sq(p))))
+                .filter(|&(_, distance)| distance <= 64.0)
+                .min_by(|a, b| a.1.total_cmp(&b.1))
+                .map(|(i, _)| i)
+        };
+        if response.drag_started_by(primary) {
+            editor.selected_surface_point = ui
+                .input(|i| i.pointer.press_origin())
+                .filter(|&p| in_scene(p))
+                .and_then(nearest);
+            editor.dragging_surface_point = editor.selected_surface_point.is_some();
+        } else if response.clicked_by(primary) {
+            if let Some(cursor) = cursor {
+                editor.selected_surface_point = nearest(cursor);
+                if editor.selected_surface_point.is_none() {
+                    if let Some(point) = surface_point_at(mesh, depth, camera, rect, cursor) {
+                        editor.selected_surface_point = Some(editor.doc.surface_points.len());
+                        editor.doc.surface_points.push(point);
+                        editor.mark_dirty();
+                    }
+                }
+                ui.ctx().request_repaint();
+            }
+        }
+        if editor.dragging_surface_point
+            && (response.dragged_by(primary) || response.drag_stopped_by(primary))
+        {
+            if let Some((index, point)) = editor.selected_surface_point.zip(
+                cursor.and_then(|p| surface_point_at(mesh, depth, camera, rect, p)),
+            ) {
+                if editor.doc.surface_points[index] != point {
+                    editor.doc.surface_points[index] = point;
+                    editor.mark_dirty();
+                }
+            }
+        }
+        if !ui.input(|i| i.pointer.primary_down() && i.focused) {
+            editor.dragging_surface_point = false;
+        }
+        if response.hovered()
+            && !ui.ctx().wants_keyboard_input()
+            && ui.input(|i| i.key_pressed(egui::Key::Delete))
+        {
+            editor.delete_surface_point();
+            ui.ctx().request_repaint();
+        }
+    }
+
+    let painter = ui.painter().with_clip_rect(rect);
+    for (index, point) in editor.doc.surface_points.iter().copied().enumerate() {
+        if let Some(center) = project(point) {
+            let selected =
+                editor.surface_points_active() && editor.selected_surface_point == Some(index);
+            let (radius, color) = if selected {
+                (7., Color32::from_rgb(255, 202, 105))
+            } else {
+                (5., Color32::from_rgb(105, 212, 236))
+            };
+            painter.add(egui::Shape::convex_polygon(
+                diamond(center, radius),
+                color,
+                Stroke::new(1.2_f32, Color32::from_rgb(23, 28, 35)),
+            ));
+        }
+    }
 }
 
 fn axis_offsets(
@@ -263,7 +403,7 @@ fn marks(
     rect: Rect,
     id: BoneId,
 ) -> Vec<(usize, Vec<Pos2>)> {
-    if editor.scene_tool == SceneTool::Select {
+    if matches!(editor.scene_tool, SceneTool::Select | SceneTool::SurfacePoints) {
         return Vec::new();
     }
     let axes = active_axes(model, editor.scene_tool, id);

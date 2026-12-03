@@ -1632,6 +1632,12 @@ impl Viewer {
         }
         let mask = vec![0.0; surface.rest.len()];
         let mut mesh = BodyMesh::new(&surface, &mask);
+        if let Some(project) = &self.opening_project {
+            if let Err(error) = project.anatomy.validate_surface_points(mesh.indices.len() / 3) {
+                self.error = error;
+                return;
+            }
+        }
         mesh.set_imported_uv(&rig.appearance.face_uv);
         let mut model = Model {
             paint: PosePaint::default(),
@@ -1853,7 +1859,7 @@ impl eframe::App for Viewer {
                 editor.topology
             });
             let show_topology = topology != render::TopologyDisplay::Surface;
-            let anatomy_drag = self.anatomy_is_dragging();
+            let anatomy_drag = self.anatomy_claims_primary_drag();
             let Some(model) = &mut self.model else {
                 ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER,
                     "Откройте модель или проект через меню «Файл»",
@@ -2150,7 +2156,9 @@ impl eframe::App for Viewer {
                 },
             );
             let display = self.skeleton;
-            let depth = if !display.in_front && display.opacity > 0.0 && (display.ordinary || display.polygonal) {
+            let skeleton_depth = !display.in_front && (display.ordinary || display.polygonal);
+            let point_depth = self.anatomy.as_ref().is_some_and(anatomy::Editor::needs_surface_point_depth);
+            let depth = if display.opacity > 0.0 && (skeleton_depth || point_depth) {
                 if let Some(index) = &mut self.skeleton_depth {
                     if self.skeleton_depth_dirty {
                         index.refit_display(&model.mesh);
@@ -2163,13 +2171,16 @@ impl eframe::App for Viewer {
             } else {
                 None
             };
-            let overlay = skeleton_display::Overlay::new(ui, rect, &self.camera, depth);
+            let overlay = skeleton_display::Overlay::new(ui, rect, &self.camera, depth.filter(|_| skeleton_depth));
             if let Some(editor) = &mut self.anatomy {
                 let over_dock = response.interact_pointer_pos().is_some_and(|pointer|
                     anatomy::scene_excludes_pointer(rect, pointer));
                 if anatomy::overlay(editor, model, &overlay, &response, display, &self.geometric_bones,
-                    tool == TouchTool::Camera && !over_dock) {
+                    tool == TouchTool::Camera && !over_dock && !editor.surface_points_active()) {
                     ctx.request_repaint();
+                }
+                if let Some(depth) = depth.filter(|_| point_depth) {
+                    editor.surface_points_overlay(ui, &response, model, &self.camera, depth);
                 }
                 anatomy::scene_hud(ui, rect, &self.camera, editor, model, &mut self.tool);
             } else if display.ordinary {

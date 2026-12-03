@@ -384,6 +384,14 @@ pub(super) struct Document {
     pub experiments: Vec<Configuration>,
     pub active: Option<usize>,
     pub selected: Vec<BoneId>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub surface_points: Vec<SurfacePoint>,
+}
+
+#[derive(Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub(super) struct SurfacePoint {
+    pub triangle: usize,
+    pub barycentric: [f32; 3],
 }
 
 impl Document {
@@ -393,7 +401,22 @@ impl Document {
             experiments: Vec::new(),
             active: None,
             selected: Vec::new(),
+            surface_points: Vec::new(),
         }
+    }
+
+    pub(super) fn validate_surface_points(&self, triangle_count: usize) -> Result<(), String> {
+        if self.surface_points.iter().any(|point| {
+            point.triangle >= triangle_count
+                || !point
+                    .barycentric
+                    .iter()
+                    .all(|value| (0.0..=1.0).contains(value))
+                || (point.barycentric.iter().sum::<f32>() - 1.0).abs() > 1e-5
+        }) {
+            return Err("Некорректная привязка опорной точки к сетке.".into());
+        }
+        Ok(())
     }
 
     pub fn current(&self) -> &Configuration {
@@ -623,7 +646,9 @@ fn coordinates() -> serde_json::Value {
         "rig_translation": "glTF parent-local meters",
         "bind_matrices": "glTF column-major",
         "weight_vertex_order": "KTF imported welded vertex order, grouped by mesh",
-        "pose_parameter_units": ["Percent", "Degrees", "Millimeters"]
+        "pose_parameter_units": ["Percent", "Degrees", "Millimeters"],
+        "surface_point_triangle": "zero-based KTF render triangle index for resource.subdivision",
+        "surface_point_barycentric": "unitless weights in render triangle vertex order"
     })
 }
 

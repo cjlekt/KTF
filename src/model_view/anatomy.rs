@@ -22,6 +22,7 @@ enum SceneTool {
     Select,
     Rotate,
     Translate,
+    SurfacePoints,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -68,6 +69,8 @@ pub(super) struct Editor {
     pub(super) topology_changed: bool,
     scene_tool: SceneTool,
     drag: Option<(BoneId, usize, egui::Vec2)>,
+    selected_surface_point: Option<usize>,
+    dragging_surface_point: bool,
     pose_pending: bool,
     closing: bool,
     close_confirmed: bool,
@@ -119,6 +122,8 @@ impl Editor {
             topology_changed: false,
             scene_tool: SceneTool::Select,
             drag: None,
+            selected_surface_point: None,
+            dragging_surface_point: false,
             pose_pending: false,
             closing: false,
             close_confirmed: false,
@@ -753,7 +758,13 @@ impl Editor {
                     (TouchTool::Press, "Нажать"),
                     (TouchTool::Driver, "Driver-кисть"),
                 ] {
-                    ui.selectable_value(tool, kind, name);
+                    if ui.selectable_value(tool, kind, name).clicked()
+                        && kind != TouchTool::Camera
+                        && self.scene_tool == SceneTool::SurfacePoints
+                    {
+                        self.scene_tool = SceneTool::Select;
+                        self.dragging_surface_point = false;
+                    }
                 }
             });
             ui.checkbox(&mut c.adaptive, "Адаптивные веса тканей");
@@ -1092,14 +1103,28 @@ impl Viewer {
         });
         egui::TopBottomPanel::bottom("anatomy_status").show(ctx, |ui| {
             ui.horizontal_wrapped(|ui| {
-                if editor.doc.selected.is_empty() {
+                if editor.surface_points_active() {
+                    ui.weak("ЛКМ · поставить или выбрать   ЛКМ с движением · переместить   ПКМ · орбита");
+                    ui.label(format!("Точек: {}", editor.doc.surface_points.len()));
+                    if ui
+                        .add_enabled(
+                            editor.selected_surface_point.is_some(),
+                            egui::Button::new("Удалить точку"),
+                        )
+                        .on_hover_text("Delete при указателе над сценой")
+                        .clicked()
+                    {
+                        editor.delete_surface_point();
+                    }
+                } else if editor.doc.selected.is_empty() {
                     ui.weak("ЛКМ · выбор   Shift · несколько   ПКМ · орбита");
-                }
-                for id in editor.doc.selected.iter().take(4) {
-                    ui.label(&editor.labels[id]);
-                }
-                if editor.doc.selected.len() > 4 {
-                    ui.weak(format!("+{}", editor.doc.selected.len() - 4));
+                } else {
+                    for id in editor.doc.selected.iter().take(4) {
+                        ui.label(&editor.labels[id]);
+                    }
+                    if editor.doc.selected.len() > 4 {
+                        ui.weak(format!("+{}", editor.doc.selected.len() - 4));
+                    }
                 }
                 if !self.error.is_empty() {
                     ui.colored_label(Color32::LIGHT_RED, &self.error);
@@ -1450,7 +1475,7 @@ impl Viewer {
         if self.tool != TouchTool::Camera && editor.components().contact {
             return false;
         }
-        if editor.scene_tool == SceneTool::Select {
+        if matches!(editor.scene_tool, SceneTool::Select | SceneTool::SurfacePoints) {
             return false;
         }
         let pointer = ui.input(|i| i.pointer.press_origin());
@@ -1482,7 +1507,7 @@ impl Viewer {
                             edit.translation_mm[axis] = (edit.translation_mm[axis] + delta * 0.85)
                                 .clamp(-100_000., 100_000.)
                         }
-                        SceneTool::Select => {}
+                        SceneTool::Select | SceneTool::SurfacePoints => {}
                     }
                     editor.store(id, edit);
                     editor.pose_pending = false;
@@ -1499,14 +1524,45 @@ impl Viewer {
         changed
     }
 
-    pub(super) fn anatomy_is_dragging(&self) -> bool {
-        self.anatomy.as_ref().is_some_and(|e| e.drag.is_some())
+    pub(super) fn anatomy_claims_primary_drag(&self) -> bool {
+        self.anatomy
+            .as_ref()
+            .is_some_and(|e| e.drag.is_some() || e.surface_points_active())
     }
 
     pub(super) fn mark_anatomy_dirty(&mut self) {
         if let Some(editor) = &mut self.anatomy {
             editor.dirty = true;
         }
+    }
+}
+
+impl Editor {
+    pub(super) fn surface_points_active(&self) -> bool {
+        self.scene_tool == SceneTool::SurfacePoints
+    }
+
+    pub(super) fn needs_surface_point_depth(&self) -> bool {
+        self.surface_points_active() || !self.doc.surface_points.is_empty()
+    }
+
+    fn delete_surface_point(&mut self) {
+        if let Some(index) = self.selected_surface_point.take() {
+            self.doc.surface_points.remove(index);
+            self.dragging_surface_point = false;
+            self.mark_dirty();
+        }
+    }
+
+    pub(super) fn surface_points_overlay(
+        &mut self,
+        ui: &egui::Ui,
+        response: &Response,
+        model: &Model,
+        camera: &crate::camera::Camera,
+        depth: &crate::surface_snap::Index,
+    ) {
+        scene::surface_points(ui, response, self, &model.mesh, camera, depth);
     }
 }
 
