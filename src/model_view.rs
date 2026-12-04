@@ -8,7 +8,7 @@ use std::path::Path;
 pub(crate) mod audit;
 mod anatomy;
 #[cfg(feature = "anatomy-trace")]
-mod anatomy_trace;
+pub(crate) mod anatomy_trace;
 mod anatomy_graph;
 mod anatomy_landmarks;
 mod anatomy_project;

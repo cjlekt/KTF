@@ -507,6 +507,8 @@ pub(crate) fn solve_imported_sweep(
     }
     #[cfg(test)]
     let pairs = crate::contact_profile::stage("ccd_pairs");
+    #[cfg(feature = "anatomy-trace")]
+    let mut observer = crate::model_view::anatomy_trace::SweepObserver::begin(start, end);
     let cell = |p: Vec3| (p / 0.20).floor().as_ivec3();
     let mut contacts = Vec::new();
     for (source, target) in [(chest, limb), (limb, chest)] {
@@ -561,12 +563,20 @@ pub(crate) fn solve_imported_sweep(
                     }
                 }
             }
-            contacts.extend(earliest.map(|(_, pair)| pair));
+            if let Some((_time, pair)) = earliest {
+                #[cfg(feature = "anatomy-trace")]
+                if let Some(trace) = &mut observer {
+                    trace.selected(_time, pair.nodes, pair.weights, pair.normal);
+                }
+                contacts.push(pair);
+            }
         }
     }
     #[cfg(test)]
     drop(pairs);
     if contacts.is_empty() {
+        #[cfg(feature = "anatomy-trace")]
+        if let Some(trace) = observer { trace.finish(); }
         return 0;
     }
     #[cfg(test)]
@@ -577,13 +587,25 @@ pub(crate) fn solve_imported_sweep(
         .collect();
     let mut edge_lambda = vec![0.0; lengths.len()];
     let mut contact_lambda = vec![0.0; contacts.len()];
-    for _ in 0..6 {
+    for _iteration in 0..6 {
         solve_lengths(end, mobility, &lengths, &mut edge_lambda, 0.65);
-        for (pair, lambda) in contacts.iter().zip(&mut contact_lambda) {
+        #[cfg(feature = "anatomy-trace")]
+        if let Some(trace) = &mut observer { trace.after_lengths(_iteration + 1, end); }
+        for (_order, (pair, lambda)) in contacts.iter().zip(&mut contact_lambda).enumerate() {
+            #[cfg(feature = "anatomy-trace")]
+            let before = observer.as_ref().and_then(|trace| trace.before_pair(_order, end));
             // Geometric contact has zero clearance. Only the normal is projected.
             project_soft_contact(end, mobility, pair, lambda, 0.0);
+            #[cfg(feature = "anatomy-trace")]
+            if let (Some(trace), Some(before)) = (&mut observer, before) {
+                trace.after_pair(_order, before, end, *lambda);
+            }
         }
+        #[cfg(feature = "anatomy-trace")]
+        if let Some(trace) = &mut observer { trace.after_iteration(end); }
     }
+    #[cfg(feature = "anatomy-trace")]
+    if let Some(trace) = observer { trace.finish(); }
     contact_lambda.iter().filter(|&&value| value > 0.0).count()
 }
 
