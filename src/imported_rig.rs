@@ -2329,6 +2329,45 @@ impl ImportedRig {
             .collect()
     }
 
+    pub(crate) fn hand_joint(&self, forearm: usize) -> Option<usize> {
+        self.nodes.iter().enumerate().find_map(|(id, node)| {
+            (node.parent == Some(forearm)
+                && ["hand", "wrist"].iter().any(|name| node.name.to_ascii_lowercase().contains(name)))
+                .then_some(id)
+        })
+    }
+
+    pub(crate) fn contact_chain_weights<const N: usize>(
+        &self,
+        chains: &[[Option<usize>; 3]; N],
+    ) -> Vec<[[f32; 3]; N]> {
+        // Original skin weights keep anatomical membership independent of pose or contact.
+        let membership: Vec<_> = (0..self.nodes.len()).map(|joint| {
+            let mut cursor = Some(joint);
+            while let Some(id) = cursor {
+                for (chain, joints) in chains.iter().enumerate() {
+                    if let Some(segment) = joints.iter().position(|&candidate| candidate == Some(id)) {
+                        return Some((chain, segment));
+                    }
+                }
+                cursor = self.nodes[id].parent;
+            }
+            None
+        }).collect();
+
+        self.meshes.iter().flat_map(|mesh| mesh.vertices.iter().map(|vertex| {
+            let mut weights = [[0.; 3]; N];
+            if let Some(skin) = mesh.skin {
+                for &(slot, weight) in &vertex.weights {
+                    if let Some((chain, segment)) = membership[self.skins[skin].joints[slot]] {
+                        weights[chain][segment] += weight;
+                    }
+                }
+            }
+            weights
+        })).collect()
+    }
+
     pub fn body_contact_groups(&self, rest: &[Vec3]) -> (Vec<bool>, Vec<f32>) {
         use JointRole::*;
         let map = self.retarget();

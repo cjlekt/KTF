@@ -95,6 +95,7 @@ impl Editor {
             |m| Components {
                 contact: true,
                 forearm_stop: false,
+                marker_contact: false,
                 contact_search_hint: false,
                 folds: m.skin.is_some(),
                 preserve_volume: m.rig.preserve_volume,
@@ -751,6 +752,7 @@ impl Editor {
         tool: &mut TouchTool,
         functional_available: bool,
         stop_marks: Option<usize>,
+        marker_contact: Option<(usize, usize)>,
         search_faces: Option<usize>,
     ) {
         let c = &mut self.doc.current_mut().components;
@@ -769,6 +771,19 @@ impl Editor {
                 ui.weak(format!("Опорных точек передней границы: {marks}"));
             } else {
                 ui.weak("Нет подходящей разметки передней поверхности туловища.");
+            }
+        }
+        ui.add_enabled(
+            stop_supported,
+            egui::Checkbox::new(&mut c.marker_contact, "Контакт по опорным точкам (эксп.)"),
+        )
+        .on_hover_text("Ромбики на конечности используются как пробы контакта, остальные размечают опорную поверхность.")
+        .on_disabled_hover_text("Доступен со штатным контактом без IPC и функционального плечевого пояса.");
+        if c.marker_contact && stop_supported {
+            if let Some((moving, support)) = marker_contact {
+                ui.weak(format!("Точек на конечностях: {moving} · прочих опорных: {support}"));
+            } else {
+                ui.weak("Добавьте опорные точки на треугольную сетку модели.");
             }
         }
         let search_supported = c.contact && !crate::ipc_contact::enabled();
@@ -991,6 +1006,11 @@ impl Model {
         self.configure_forearm_stop(
             points,
             components.contact && components.forearm_stop && !crate::ipc_contact::enabled()
+                && components.functional_strength.unwrap_or(0.0) == 0.0,
+        );
+        self.configure_marker_contact(
+            points,
+            components.contact && components.marker_contact && !crate::ipc_contact::enabled()
                 && components.functional_strength.unwrap_or(0.0) == 0.0,
         );
         self.configure_contact_search(
@@ -1410,6 +1430,7 @@ impl Viewer {
                                         &mut self.tool,
                                         model.rig.functional_girdle_strength().is_some(),
                                         model.forearm_stop.as_ref().map(|stop| stop.marks),
+                                        model.marker_contact.as_ref().map(super::marker_contact::MarkerContact::coverage),
                                         model.leg_contact.search.as_ref().map(|search| search.marked_faces),
                                     );
                                     if editor.components().contact
@@ -1621,8 +1642,14 @@ impl Editor {
         if let Some(index) = self.selected_surface_point.take() {
             self.doc.remove_surface_point(index);
             self.dragging_surface_point = false;
-            self.mark_dirty();
+            self.surface_points_changed();
         }
+    }
+
+    fn surface_points_changed(&mut self) {
+        self.mark_dirty();
+        let components = self.components();
+        self.pose_pending |= components.contact && components.marker_contact;
     }
 
     fn toggle_surface_point_symmetry(&mut self) {
@@ -1656,7 +1683,7 @@ impl Editor {
         match self.doc.add_surface_point(point, mirror) {
             Ok(index) => {
                 self.selected_surface_point = Some(index);
-                self.mark_dirty();
+                self.surface_points_changed();
             }
             Err(error) => self.status = error.into(),
         }
@@ -1677,7 +1704,7 @@ impl Editor {
         }
         self.doc.surface_points[index].attachment = point;
         if changed {
-            self.mark_dirty();
+            self.surface_points_changed();
         }
     }
 

@@ -88,6 +88,12 @@ pub(crate) struct Patch {
     allowed: Vec<bool>,
 }
 
+impl Patch {
+    pub(crate) fn from_mask(allowed: Vec<bool>) -> Self {
+        Self { allowed }
+    }
+}
+
 #[derive(Clone, Copy, PartialEq)]
 struct Visit(f32, usize);
 impl Eq for Visit {}
@@ -207,11 +213,30 @@ impl Index {
         }
     }
 
+    pub(crate) fn for_contact_triangles(triangles: &[[usize; 3]], positions: &[Vec3]) -> Self {
+        Self::from_display_faces(
+            triangles.iter().map(|ids| Self::display_face_from_points(ids.map(|i| positions[i]))),
+            true,
+        )
+    }
+
+    pub(crate) fn refit_contact_triangles(&mut self, triangles: &[[usize; 3]], positions: &[Vec3]) {
+        debug_assert_eq!(self.faces.len(), triangles.len());
+        for (face, ids) in self.faces.iter_mut().zip(triangles) {
+            *face = Self::display_face_from_points(ids.map(|i| positions[i]));
+        }
+        self.refit_bounds();
+    }
+
     pub(crate) fn refit_display(&mut self, mesh: &crate::body_mesh::BodyMesh) {
         debug_assert_eq!(self.faces.len() * 3, mesh.indices.len());
         for (face, indices) in self.faces.iter_mut().zip(mesh.indices.chunks_exact(3)) {
             *face = Self::display_face(mesh, indices);
         }
+        self.refit_bounds();
+    }
+
+    fn refit_bounds(&mut self) {
         for i in (0..self.nodes.len()).rev() {
             self.nodes[i].bounds = match &self.nodes[i].children {
                 Children::Branch(a, b) => self.nodes[*a].bounds.union(self.nodes[*b].bounds),

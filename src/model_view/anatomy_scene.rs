@@ -303,6 +303,7 @@ pub(super) fn surface_points(
                 cursor.and_then(|p| surface_point_at(depth, camera, rect, p)),
             ) {
                 editor.move_surface_point(model, index, point);
+                ui.ctx().request_repaint();
             }
         }
         if !ui.input(|i| i.pointer.primary_down() && i.focused) {

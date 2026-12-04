@@ -141,6 +141,7 @@ fn landmark_forearm_stop_on_saved_scene() {
         let mut model = Model {
             paint: PosePaint::default(),
             forearm_stop: None,
+            marker_contact: None,
             adaptive: true,
             bindings: rig.tissue_bindings(rig.breast_joints()),
             breasts: rig.breast_joints(),

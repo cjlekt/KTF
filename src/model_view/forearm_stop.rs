@@ -223,7 +223,7 @@ impl ForearmStop {
     }
 }
 
-fn marked_patch(
+pub(super) fn marked_patch(
     rest: &[Vec3],
     faces: &[Option<[usize; 3]>],
     marks: &[SurfacePoint],

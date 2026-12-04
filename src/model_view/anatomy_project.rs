@@ -332,6 +332,8 @@ pub(super) struct Components {
     #[serde(default)]
     pub forearm_stop: bool,
     #[serde(default)]
+    pub marker_contact: bool,
+    #[serde(default)]
     pub contact_search_hint: bool,
     pub folds: bool,
     pub preserve_volume: bool,
@@ -348,6 +350,7 @@ impl Default for Components {
         Self {
             contact: false,
             forearm_stop: false,
+            marker_contact: false,
             contact_search_hint: false,
             folds: false,
             preserve_volume: true,

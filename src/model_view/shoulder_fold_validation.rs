@@ -12,7 +12,7 @@ use super::{
     ChestGravity, ImportedRig, Model, PosePaint,
 };
 
-fn model(path: &Path, tagged: &Path) -> (Project, Model) {
+pub(super) fn model(path: &Path, tagged: &Path) -> (Project, Model) {
     let project = Project::open(path).unwrap();
     assert_eq!(project.resource.subdivision, 0);
     let import_start = std::time::Instant::now();
@@ -50,6 +50,7 @@ fn model(path: &Path, tagged: &Path) -> (Project, Model) {
     let mut model = Model {
         paint: PosePaint::default(),
         forearm_stop: None,
+        marker_contact: None,
         adaptive: true,
         bindings: rig.tissue_bindings(rig.breast_joints()),
         breasts: rig.breast_joints(),
@@ -75,12 +76,15 @@ fn model(path: &Path, tagged: &Path) -> (Project, Model) {
         layer.validate_edit(&snapshot).unwrap();
         layer.apply_project_edit(snapshot);
     }
-    let configuration = project.anatomy.current();
+    let mut configuration = project.anatomy.current().clone();
+    if env::var_os("KAF_AUDIT_USE_MARKER_CONTACT").is_some() {
+        configuration.components.marker_contact = true;
+    }
     assert!(configuration.components.contact);
     assert!(
         !configuration.components.forearm_stop && !configuration.components.contact_search_hint
     );
-    model.apply_anatomy_configuration(configuration, &project.anatomy.surface_points);
+    model.apply_anatomy_configuration(&configuration, &project.anatomy.surface_points);
     (project, model)
 }
 
@@ -170,7 +174,9 @@ fn compare_saved_shoulder_trajectory() {
         let elapsed_ms = frame_start.elapsed().as_secs_f64() * 1000.0;
         let trace = crate::contact_profile::finish();
         let stock_bones = &trace.snapshots["stock_bones"];
-        assert_eq!(stock_bones, &trace.snapshots["after_bones"]);
+        if resolved.marker_contact.is_none() {
+            assert_eq!(stock_bones, &trace.snapshots["after_bones"]);
+        }
         let pressure = &trace.snapshots["pressure"];
         for positions in [
             &raw_skin,
@@ -191,7 +197,17 @@ fn compare_saved_shoulder_trajectory() {
         let upper_depth = upper_metric.depth(&points, units, refined);
         let pose_points =
             [upper, lower, 43, 42].map(|id| resolved.rig.anatomy_point(id, [0.0; 3]).to_array());
+        let marker = resolved.marker_contact.as_ref().map(|contact| {
+            json!({
+                "ms": contact.last.ms,
+                "manual_contacts": contact.last.manual_contacts,
+                "support_contacts": contact.last.support_contacts,
+                "before_mm": contact.last.before * units,
+                "after_mm": contact.last.after * units,
+            })
+        });
         let command = json!({
+            "marker":marker,
             "forearm_depth_mm": forearm_depth, "upper_depth_mm": upper_depth,
             "pose_points": pose_points,
             "step":step,"angle_xyz_deg":angles.to_array(),"motion_fraction":fraction,

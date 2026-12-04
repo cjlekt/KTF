@@ -13,6 +13,7 @@ mod anatomy_project;
 mod bone_edit;
 mod contact_search;
 mod forearm_stop;
+mod marker_contact;
 #[cfg(test)]
 mod forearm_stop_audit;
 #[cfg(test)]
@@ -1143,6 +1144,7 @@ include!("polygon_view.rs");
 struct Model {
     paint: PosePaint,
     forearm_stop: Option<forearm_stop::ForearmStop>,
+    marker_contact: Option<marker_contact::MarkerContact>,
     adaptive: bool,
     bindings: Vec<Option<(usize, usize, f32)>>,
     breasts: [Option<usize>; 2],
@@ -1160,6 +1162,14 @@ struct Model {
 }
 
 impl Model {
+    fn configure_marker_contact(&mut self, points: &[anatomy_project::MarkedSurfacePoint], enabled: bool) {
+        if !enabled || points.is_empty() {
+            self.marker_contact = None;
+        } else if self.marker_contact.as_ref().is_none_or(|contact| !contact.matches(points)) {
+            self.marker_contact = marker_contact::MarkerContact::new(self, points);
+        }
+    }
+
     fn configure_forearm_stop(&mut self, points: &[anatomy_project::MarkedSurfacePoint], enabled: bool) {
         if !enabled || points.len() < 3 {
             self.forearm_stop = None;
@@ -1328,6 +1338,15 @@ impl Model {
             }
             limited
         } else { offsets };
+        let marker_limited = self.marker_contact.as_mut().and_then(|contact| {
+            contact.constrain(&self.rig, &self.surface.rest, &before, &self.offsets, offsets)
+        });
+        let offsets = if let Some(marker_limited) = marker_limited.as_deref() {
+            before = self.rig.evaluate(None, 0.0, marker_limited);
+            marker_limited
+        } else {
+            offsets
+        };
         #[cfg(test)]
         crate::contact_profile::snapshot("after_bones", &before);
         self.gravity.apply(&mut before);
@@ -1743,6 +1762,7 @@ impl Viewer {
         let mut model = Model {
             paint: PosePaint::default(),
             forearm_stop: None,
+            marker_contact: None,
             adaptive: true,
             bindings: rig.tissue_bindings(rig.breast_joints()),
             breasts: rig.breast_joints(),
@@ -2398,6 +2418,7 @@ mod tests {
         let model = Model {
             paint: PosePaint::default(),
             forearm_stop: None,
+            marker_contact: None,
             adaptive: true,
             bindings: rig.tissue_bindings(rig.breast_joints()),
             breasts: rig.breast_joints(),
@@ -2646,6 +2667,7 @@ mod tests {
                 joint: Some(joint),
                 paint: Default::default(),
                 forearm_stop: None,
+                marker_contact: None,
                 adaptive: false,
                 bindings: rig.tissue_bindings(rig.breast_joints()),
                 breasts: rig.breast_joints(),
@@ -2730,6 +2752,7 @@ mod tests {
         let mut model = Model {
             paint: PosePaint::default(),
             forearm_stop: None,
+            marker_contact: None,
             adaptive: false,
             bindings: rig.tissue_bindings(rig.breast_joints()),
             breasts: rig.breast_joints(),
@@ -3012,6 +3035,7 @@ mod tests {
             joint: Some(joint),
             paint: PosePaint::default(),
             forearm_stop: None,
+            marker_contact: None,
             adaptive: true,
             bindings: rig.tissue_bindings(rig.breast_joints()),
             breasts: rig.breast_joints(),
