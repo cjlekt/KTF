@@ -151,6 +151,14 @@ impl ContactQuality {
     }
 }
 
+#[derive(Default)]
+struct ContactTargets {
+    previous: Vec<Vec3>,
+    incoming: Vec<Vec3>,
+    swept: Vec<Vec3>,
+    resume_from_recovery: bool,
+}
+
 pub(crate) struct BodyContact {
     search: Option<contact_search::ContactSearch>,
     chest_pressure: f32,
@@ -163,6 +171,7 @@ pub(crate) struct BodyContact {
     ipc_status: std::cell::RefCell<String>,
     contact_mobility: Vec<f32>,
     previous_surface: std::cell::RefCell<Vec<Vec3>>,
+    contact_targets: std::cell::RefCell<ContactTargets>,
     fallback_iterations: std::cell::Cell<usize>,
     previous_surface_valid: std::cell::Cell<bool>,
     contact_quality: std::cell::Cell<ContactQuality>,
@@ -287,6 +296,7 @@ impl BodyContact {
             ipc_status: Default::default(),
             contact_mobility,
             previous_surface: Default::default(),
+            contact_targets: Default::default(),
             fallback_iterations: Default::default(),
             previous_surface_valid: Default::default(),
             contact_quality: std::cell::Cell::new(ContactQuality::default()),
@@ -732,37 +742,146 @@ impl BodyContact {
             return 0;
         }
         let mut previous = self.previous_surface.borrow_mut();
+        let mut targets = self.contact_targets.borrow_mut();
+        let ContactTargets {
+            previous: prior_target,
+            incoming: target,
+            swept: projected_target,
+            resume_from_recovery,
+        } = &mut *targets;
+        let target_changed = prior_target.as_slice() != points;
+        let contact_enabled = enabled && self.repulsion > 0.0;
+        if target_changed {
+            target.clear();
+            target.extend_from_slice(points);
+        }
+        if target_changed || !contact_enabled {
+            projected_target.clear();
+        }
+        let resume = (target_changed || !contact_enabled)
+            && std::mem::take(resume_from_recovery);
         self.contact_quality.set(ContactQuality::default());
         self.fallback_iterations.set(0);
         let mut hits = 0;
-        if enabled && self.repulsion > 0.0 {
-            // KTF-INVARIANT KTF-024: CCD needs an admissible starting surface.
-            // A penetrated pose is handled by the existing recovery path.
-            if self.previous_surface_valid.get() {
-                hits = crate::tissue_solver::solve_imported_sweep(
-                    &previous,
-                    points,
-                    &self.chest_faces,
-                    &self.triangles,
-                    &self.contact_edges,
-                    &self.contact_mobility,
+        if contact_enabled {
+            // KTF-BUG-CCD-HISTORY: the published surface can differ from an
+            // unchanged pressure target. That correction is not new motion.
+            // Re-evaluate discrete contact even when CCD has no new motion.
+            let admissible = self.previous_surface_valid.get();
+            let sweep = admissible && target_changed;
+            // A newly accepted recovery has a different correction from the
+            // rejected sweep. Resume from that surface with real input motion
+            // first; the legacy sweep can still handle an unresolved retry.
+            let mut relative = None;
+            if sweep && resume {
+                relative = self.try_target_motion(
+                    surface, &previous, prior_target, target, projected_target, points,
                 );
             }
-            #[cfg(test)]
-            crate::contact_profile::snapshot("sweep", points);
-            if self.crossings(surface, points, |_, _| true) {
-                self.separate_chest(surface, points);
+            if let Some(recovered_hits) = relative {
+                hits = recovered_hits;
+                #[cfg(test)]
+                crate::contact_profile::snapshot(
+                    "sweep",
+                    if projected_target.is_empty() { target } else { projected_target },
+                );
+            } else {
+                if sweep {
+                    hits = self.sweep_contact(&previous, points);
+                    if target.as_slice() != points {
+                        projected_target.extend_from_slice(points);
+                    }
+                } else if admissible && !target_changed && !projected_target.is_empty() {
+                    // A genuine sweep can stop a crossing even when both endpoint
+                    // meshes are clear. Keep only the projection on this input;
+                    // the fresh tissue recovery below still runs independently.
+                    points.copy_from_slice(projected_target);
+                }
+                let swept = sweep && !projected_target.is_empty();
+                #[cfg(test)]
+                crate::contact_profile::snapshot("sweep", points);
+                if self.crossings(surface, points, |_, _| true) {
+                    self.separate_chest(surface, points);
+                    if swept && !resume && self.contact_quality.get().crossings != 0 {
+                        if let Some(recovered_hits) = self.try_target_motion(
+                            surface, &previous, prior_target, target, projected_target, points,
+                        ) {
+                            hits = recovered_hits;
+                            *resume_from_recovery = true;
+                        }
+                    }
+                }
             }
         }
-        self.previous_surface_valid
-            .set(if enabled && self.repulsion > 0.0 {
-                self.contact_quality.get().crossings == 0
-            } else {
-                !self.crossings(surface, points, |_, _| true)
-            });
+        let valid = if contact_enabled {
+            self.contact_quality.get().crossings == 0
+        } else {
+            !self.crossings(surface, points, |_, _| true)
+        };
+        self.previous_surface_valid.set(valid);
+        if !valid {
+            projected_target.clear();
+        }
         previous.clear();
         previous.extend_from_slice(points);
+        if target_changed {
+            std::mem::swap(prior_target, target);
+        }
         hits
+    }
+
+    fn sweep_contact(&self, from: &[Vec3], to: &mut [Vec3]) -> usize {
+        crate::tissue_solver::solve_imported_sweep(
+            from,
+            to,
+            &self.chest_faces,
+            &self.triangles,
+            &self.contact_edges,
+            &self.contact_mobility,
+        )
+    }
+
+    fn try_target_motion(
+        &self,
+        surface: &Surface,
+        previous: &[Vec3],
+        prior_target: &[Vec3],
+        target: &[Vec3],
+        projected_target: &mut Vec<Vec3>,
+        points: &mut [Vec3],
+    ) -> Option<usize> {
+        if prior_target.len() != target.len() || previous.len() != target.len() {
+            return None;
+        }
+        #[cfg(test)]
+        let _retry = crate::contact_profile::stage("ccd_retry");
+        // Sweep only the new material displacement from the same admissible
+        // start. Remove the prior recovery displacement before the discrete
+        // pass so that pressure and relaxation still use the fresh target.
+        let motion = || {
+            (0..target.len()).map(|i| previous[i] + (target[i] - prior_target[i]))
+        };
+        let mut alternate: Vec<_> = motion().collect();
+        let hits = self.sweep_contact(previous, &mut alternate);
+        for ((point, requested), uncorrected) in alternate.iter_mut().zip(target).zip(motion()) {
+            *point = *requested + (*point - uncorrected);
+        }
+        projected_target.clear();
+        if alternate != target {
+            projected_target.extend_from_slice(&alternate);
+        }
+        let original_quality = self.contact_quality.get();
+        self.contact_quality.set(ContactQuality::default());
+        if self.crossings(surface, &alternate, |_, _| true) {
+            self.separate_chest(surface, &mut alternate);
+        }
+        if self.contact_quality.get().crossings == 0 {
+            points.copy_from_slice(&alternate);
+            return Some(hits);
+        }
+        projected_target.clear();
+        self.contact_quality.set(original_quality);
+        None
     }
 
     fn separate_chest(&self, surface: &Surface, points: &mut [Vec3]) {
@@ -2416,6 +2535,58 @@ mod tests {
         );
         assert!(contact.search.is_some());
         assert_eq!(pairs(&contact), expected);
+    }
+
+    #[test]
+    fn stopped_target_keeps_the_genuine_imported_sweep() {
+        let (rig, imported) = ImportedRig::motion_sample().unwrap();
+        let start = [
+            Vec3::ZERO,
+            Vec3::X,
+            Vec3::Y,
+            Vec3::new(0.2, 0.2, 0.1),
+            Vec3::new(0.2, 0.3, 0.1),
+            Vec3::new(0.3, 0.2, 0.1),
+        ];
+        let surface = Surface {
+            rest: start.to_vec(),
+            quads: Vec::new(),
+            body_faces: Vec::new(),
+        };
+        let mut contact = BodyContact::new(&rig, &imported);
+        contact.chest_faces = vec![[0, 1, 2]];
+        contact.triangles = vec![[3, 4, 5]];
+        contact.contact_edges.clear();
+        contact.contact_mobility = vec![0., 0., 0., 1., 1., 1.];
+
+        let mut initial = start;
+        assert_eq!(contact.advance_imported(&surface, &mut initial, true), 0);
+        let mut requested = start;
+        for point in &mut requested[3..] {
+            *point += Vec3::new(0.15, 0., -0.3);
+        }
+        let mut stopped = requested;
+        assert_eq!(contact.advance_imported(&surface, &mut stopped, true), 3);
+        for (point, goal) in stopped[3..].iter().zip(&requested[3..]) {
+            assert!(point.z.abs() < 1e-6);
+            assert_eq!(point.truncate(), goal.truncate());
+        }
+        for _ in 0..3 {
+            let mut held = requested;
+            assert_eq!(contact.advance_imported(&surface, &mut held, true), 0);
+            assert_eq!(held, stopped);
+        }
+        let mut yielded_support = requested;
+        for point in &mut yielded_support[..3] {
+            point.z -= 0.5;
+        }
+        let clear_target = yielded_support;
+        assert_eq!(contact.advance_imported(&surface, &mut yielded_support, true), 0);
+        assert_eq!(yielded_support, clear_target);
+
+        let mut withdrawn = start;
+        assert_eq!(contact.advance_imported(&surface, &mut withdrawn, true), 0);
+        assert_eq!(withdrawn, start);
     }
 
     #[test]
