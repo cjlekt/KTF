@@ -1085,6 +1085,10 @@ impl Viewer {
                 if editor.dirty {
                     ui.weak("Изменён");
                 }
+                #[cfg(feature = "anatomy-trace")]
+                super::anatomy_trace::controls(
+                    ui, self.model.as_ref(), &editor.doc.surface_points,
+                );
             });
             if let Some(action) = editor.file {
                 ui.horizontal_wrapped(|ui| {

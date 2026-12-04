@@ -7,6 +7,8 @@ use std::path::Path;
 
 pub(crate) mod audit;
 mod anatomy;
+#[cfg(feature = "anatomy-trace")]
+mod anatomy_trace;
 mod anatomy_graph;
 mod anatomy_landmarks;
 mod anatomy_project;
@@ -747,6 +749,10 @@ impl BodyContact {
             }
             #[cfg(test)]
             crate::contact_profile::snapshot("sweep", points);
+            #[cfg(feature = "anatomy-trace")]
+            if self.previous_surface_valid.get() {
+                anatomy_trace::stage("ccd", points);
+            }
             if self.crossings(surface, points, |_, _| true) {
                 self.separate_chest(surface, points);
             }
@@ -1282,6 +1288,8 @@ impl Model {
         let girdle = self.rig.shoulder_girdle_offsets(self.arms, &self.offsets);
         let requested = girdle.as_deref().unwrap_or(&self.offsets);
         let mut before = self.rig.evaluate(None, 0.0, requested);
+        #[cfg(feature = "anatomy-trace")]
+        anatomy_trace::stage("skinning", &before);
         if crate::ipc_contact::enabled() {
             self.gravity.apply(&mut before);
             return before;
@@ -1323,7 +1331,11 @@ impl Model {
             }
             limited
         } else { offsets };
+        #[cfg(feature = "anatomy-trace")]
+        anatomy_trace::stage("bone_contact", &before);
         self.gravity.apply(&mut before);
+        #[cfg(feature = "anatomy-trace")]
+        anatomy_trace::stage("gravity", &before);
         #[cfg(test)]
         {
             drop(prepare);
@@ -1331,6 +1343,8 @@ impl Model {
         }
         let mut p = before.clone();
         self.leg_contact.apply(&self.surface, &mut p);
+        #[cfg(feature = "anatomy-trace")]
+        anatomy_trace::stage("pressure", &p);
         // Read load from the posed mesh and the contact displacement field.
         if self.adaptive && p != before && self.breasts.iter().any(Option::is_some) {
             let mut corrections = Vec::new();
@@ -1379,12 +1393,43 @@ impl Model {
     }
 
     fn resolve_pose(&mut self) -> Vec<Vec3> {
+        #[cfg(feature = "anatomy-trace")]
+        anatomy_trace::begin(self);
         let mut positions = self.surface_with_drivers();
         #[cfg(test)]
         crate::contact_profile::snapshot("pressure", &positions);
+        #[cfg(feature = "anatomy-trace")]
+        anatomy_trace::stage("after_adaptive_and_drivers", &positions);
         let active = self.contact_pose_active();
-        self.leg_contact
+        #[cfg(feature = "anatomy-trace")]
+        let previous_valid = self.leg_contact.previous_surface_valid.get();
+        let _ccd_hits = self.leg_contact
             .advance_imported(&self.surface, &mut positions, active);
+        #[cfg(feature = "anatomy-trace")]
+        anatomy_trace::finish(self, &positions, || {
+            let contact = &self.leg_contact;
+            let quality = contact.contact_quality.get();
+            Some(anatomy_trace::Contact {
+                enabled_for_pose: active,
+                previous_surface_valid: previous_valid,
+                final_surface_valid: contact.previous_surface_valid.get(),
+                ccd_attempted: active && contact.repulsion > 0.0 && previous_valid,
+                ccd_contact_count: _ccd_hits,
+                recovery_iterations: contact.fallback_iterations.get(),
+                final_crossings: quality.crossings,
+                signed_depth_model: quality.signed_depth,
+                surface_gap_model: quality.surface_gap,
+                pressure: contact.chest_pressure,
+                repulsion: contact.repulsion,
+                adaptive: self.adaptive,
+                local_search_faces: contact.search.as_ref().map(|search| search.marked_faces),
+                forearm_stop: self.forearm_stop.as_ref().map(|stop| anatomy_trace::Forearm {
+                    before_model: stop.last.before,
+                    after_model: stop.last.after,
+                    corrected: stop.last.corrected,
+                }),
+            })
+        });
         positions
     }
 
@@ -1632,6 +1677,8 @@ impl Viewer {
     }
 
     fn load_level(&mut self, ctx: &egui::Context, level: usize, switch: bool) {
+        #[cfg(feature = "anatomy-trace")]
+        anatomy_trace::stop("model_changed");
         let root = Path::new(env!("CARGO_MANIFEST_DIR"));
         let base = crate::default_import_model();
         let draft = Path::new(self.path.trim().trim_matches('"'));
@@ -1763,10 +1810,11 @@ impl Viewer {
         if !switch {
             self.loaded_path = Some(path.to_owned());
         }
-        ctx.send_viewport_cmd(egui::ViewportCommand::Title(format!(
-            "KTF — Импорт модели — {}",
-            model.rig.name
-        )));
+        #[cfg(not(feature = "anatomy-trace"))]
+        let title = format!("KTF — Импорт модели — {}", model.rig.name);
+        #[cfg(feature = "anatomy-trace")]
+        let title = anatomy_trace::WINDOW_TITLE.to_owned();
+        ctx.send_viewport_cmd(egui::ViewportCommand::Title(title));
         if switch {
             if let Some(old) = &self.model {
                 model.copy_pose(old);
@@ -1989,8 +2037,14 @@ impl eframe::App for Viewer {
             }
             if changed {
                 if anatomy_contact == Some(false) {
+                    #[cfg(feature = "anatomy-trace")]
+                    anatomy_trace::begin(model);
                     model.skinning_only(true, &mut self.spare_positions);
+                    #[cfg(feature = "anatomy-trace")]
+                    anatomy_trace::stage("skinning", &self.spare_positions);
                     model.add_pose_drivers(&mut self.spare_positions);
+                    #[cfg(feature = "anatomy-trace")]
+                    anatomy_trace::finish(model, &self.spare_positions, || None);
                     model.update_pose_mesh(&self.spare_positions, true);
                 } else if self.skinning_audit {
                     model.skinning_only(true, &mut self.spare_positions);
