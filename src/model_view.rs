@@ -1339,10 +1339,32 @@ impl Model {
             limited
         } else { offsets };
         let marker_limited = self.marker_contact.as_mut().and_then(|contact| {
-            contact.constrain(&self.rig, &self.surface.rest, &before, &self.offsets, offsets)
+            let penetration = contact.constrain(
+                &self.rig, &self.surface.rest, &before, &self.offsets, offsets,
+            );
+            let prediction = contact.predict(
+                &self.rig, &self.surface.rest, &before, &self.offsets, offsets, penetration.is_some(),
+            );
+            if let Some(prediction) = prediction {
+                let stock = std::mem::take(&mut contact.last);
+                let candidate = self.rig.evaluate(None, 0.0, &prediction);
+                // Reject a speculative step if it creates a contact that the
+                // insurance pass would need to correct on the candidate mesh.
+                if contact.constrain(
+                    &self.rig, &self.surface.rest, &candidate, &self.offsets, &prediction,
+                ).is_none() {
+                    before = candidate;
+                    return Some((prediction, false));
+                }
+                contact.reject_prediction(stock);
+                before = self.rig.evaluate(None, 0.0, offsets);
+            }
+            penetration.map(|offsets| (offsets, true))
         });
-        let offsets = if let Some(marker_limited) = marker_limited.as_deref() {
-            before = self.rig.evaluate(None, 0.0, marker_limited);
+        let offsets = if let Some((marker_limited, needs_evaluation)) = &marker_limited {
+            if *needs_evaluation {
+                before = self.rig.evaluate(None, 0.0, marker_limited);
+            }
             marker_limited
         } else {
             offsets

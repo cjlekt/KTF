@@ -333,6 +333,8 @@ pub(super) struct Components {
     pub forearm_stop: bool,
     #[serde(default)]
     pub marker_contact: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub predictive_gap_mm: Option<f32>,
     #[serde(default)]
     pub contact_search_hint: bool,
     pub folds: bool,
@@ -351,6 +353,7 @@ impl Default for Components {
             contact: false,
             forearm_stop: false,
             marker_contact: false,
+            predictive_gap_mm: None,
             contact_search_hint: false,
             folds: false,
             preserve_volume: true,

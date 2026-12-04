@@ -330,3 +330,283 @@ fn marked_hand_slides_releases_and_preserves_chain_lengths() {
     )
     .unwrap();
 }
+
+#[test]
+fn predicted_gap_acquires_on_approach_and_releases_after_clearance() {
+    use super::{predicted_constraint, Hit};
+    let triangle = [Vec3::ZERO, Vec3::X, Vec3::Y];
+    let probe = Probe {
+        ids: [3; 3],
+        blend: [1., 0., 0.],
+        segment: 1,
+        rest: Vec3::Z,
+    };
+    let at = |z| Vec3::new(0.25, 0.25, z);
+    let sample = |old, new: f32, gap, held| {
+        let p = at(new);
+        let hit = Hit {
+            face: 0,
+            point: at(0.),
+            normal: Vec3::Z,
+            distance: new.abs(),
+        };
+        let posed = [triangle[0], triangle[1], triangle[2], p];
+        let previous = [triangle[0], triangle[1], triangle[2], at(old)];
+        predicted_constraint(
+            probe,
+            p,
+            hit,
+            [0, 1, 2],
+            &posed,
+            &posed,
+            &previous,
+            gap,
+            0.00001,
+            held,
+        )
+        .map(|(row, _, _)| row.surface.z)
+    };
+    assert!(sample(0.001, 0.0003, 0.0001, false).is_none());
+    assert!((sample(0.001, 0.0003, 0.0005, false).unwrap() - 0.0005).abs() < 0.00001);
+    assert!(sample(0.0003, 0.0003, 0.0005, false).is_none());
+    assert!(sample(0.0003, 0.0003, 0.0005, true).is_some());
+    assert!(sample(0.0002, 0.0003, 0.0005, false).is_none());
+    assert!(sample(0.0003, 0.0006, 0.0005, true).is_none());
+    assert!(sample(-0.002, -0.003, 0.0005, false).is_none());
+}
+
+#[test]
+#[ignore = "short physical comparison on the marked project"]
+fn predictive_gap_controls_actual_forearm_clearance() {
+    use super::super::{forearm_stop::ForearmStop, forearm_stop_audit::Measurement};
+    use std::io::{BufWriter, Write};
+    let input = PathBuf::from(env::var_os("KAF_LIVE_CONTROL").unwrap());
+    let tagged = PathBuf::from(env::var_os("KAF_LIVE_TAGGED_MESH").unwrap());
+    let output = PathBuf::from(env::var_os("KAF_MARKER_OUTPUT").unwrap());
+    let (project, mut scout) = shoulder_fold_validation::model(&input, &tagged);
+    assert_eq!(project.anatomy.surface_points.len(), 271);
+    let marks = &project.anatomy.surface_points;
+    let mut active = project.anatomy.current().clone();
+    active.components.marker_contact = true;
+    active.components.predictive_gap_mm = Some(0.5);
+    scout.apply_anatomy_configuration(&active, marks);
+    let units = scout.rig.world_units_per_ktf_unit * 1000.;
+    let shoulder = Vec3::new(25.376892, -37.40985, -82.35675);
+    let elbow = Vec3::new(103.254814, 0., -54.445595);
+    let hand = scout.rig.hand_joint(scout.arms[1].unwrap()).unwrap();
+    let trial = |scout: &mut Model, b: Vec3, hand_angles| {
+        request(scout, shoulder, b);
+        scout.offsets[hand] = hand_angles;
+        let girdle = scout
+            .rig
+            .shoulder_girdle_offsets(scout.arms, &scout.offsets);
+        let requested = girdle.as_deref().unwrap_or(&scout.offsets);
+        let mut points = scout.rig.evaluate(None, 0., requested);
+        let mut center = Vec3::ZERO;
+        let mut mass = 0.;
+        for (&p, &weight) in scout.surface.rest.iter().zip(&scout.gravity.weights) {
+            center += p * weight;
+            mass += weight;
+        }
+        let stock = scout.rig.rib_contact_offsets(
+            requested,
+            center / mass,
+            &points,
+            &scout.leg_contact.chest,
+        );
+        let offsets = stock.as_deref().unwrap_or(requested);
+        if stock.is_some() {
+            points = scout.rig.evaluate(None, 0., offsets);
+        }
+        let contact = scout.marker_contact.as_mut().unwrap();
+        let fallback = contact.constrain(
+            &scout.rig,
+            &scout.surface.rest,
+            &points,
+            &scout.offsets,
+            offsets,
+        );
+        let prediction = contact.predict(
+            &scout.rig,
+            &scout.surface.rest,
+            &points,
+            &scout.offsets,
+            offsets,
+            fallback.is_some(),
+        );
+        let prediction = prediction?;
+        let witness = contact.prediction_witness;
+        let stock = std::mem::take(&mut contact.last);
+        let candidate = scout.rig.evaluate(None, 0., &prediction);
+        if contact
+            .constrain(
+                &scout.rig,
+                &scout.surface.rest,
+                &candidate,
+                &scout.offsets,
+                &prediction,
+            )
+            .is_some()
+        {
+            contact.reject_prediction(stock);
+            scout.rig.evaluate(None, 0., offsets);
+            return None;
+        }
+        let (probe, face, blend, input_gap) = witness?;
+        let ids = contact.triangles[face];
+        let [a, b, c] = ids.map(|id| candidate[id]);
+        let surface = a * blend[0] + b * blend[1] + c * blend[2];
+        let actual_gap =
+            (probe.position(&candidate) - surface).dot((b - a).cross(c - a).normalize()) * units;
+        (actual_gap > 0.47 && actual_gap < 0.61).then_some((probe, face, blend, input_gap))
+    };
+    let wrist_trials = [
+        Vec3::ZERO,
+        -45. * Vec3::X,
+        45. * Vec3::X,
+        -45. * Vec3::Y,
+        45. * Vec3::Y,
+        -45. * Vec3::Z,
+        45. * Vec3::Z,
+        -75. * Vec3::X,
+        75. * Vec3::X,
+        -75. * Vec3::Y,
+        75. * Vec3::Y,
+        -60. * Vec3::Z,
+        60. * Vec3::Z,
+    ];
+    let mut chosen = None;
+    'outer: for hand_angles in wrist_trials {
+        for y in [0., -25., 25., -50., 50.] {
+            scout.rig.reset_rib_slide();
+            let contact = scout.marker_contact.as_mut().unwrap();
+            contact.set_predictive_gap(None);
+            contact.set_predictive_gap(Some(0.5));
+            let mut targets = Vec::new();
+            for step in 0..=96 {
+                let b = elbow + Vec3::Y * y + Vec3::Z * (45. - 0.5 * step as f32);
+                targets.push(b);
+                if let Some((probe, face, blend, input_gap)) = trial(&mut scout, b, hand_angles) {
+                    if probe.segment == 1 && (0.12..0.38).contains(&(input_gap * units)) {
+                        eprintln!("motion {step}: elbow {b:?}, hand {hand_angles:?}, forearm {:?}, gap {:.3} mm",
+                            probe.ids, input_gap * units);
+                        chosen = Some((probe, face, blend, hand_angles, targets));
+                        break 'outer;
+                    }
+                }
+            }
+        }
+    }
+    let (probe, face, blend, hand_angles, mut targets) =
+        chosen.expect("no shallow approaching forearm witness without stock contact correction");
+    // Match scouting history. Resolve the same pose commands while retaining the
+    // previous tissue state.
+    let pass = |model: &mut Model, b: Vec3, trace: bool| {
+        request(model, shoulder, b);
+        model.offsets[hand] = hand_angles;
+        crate::contact_profile::begin(trace);
+        let timer = Instant::now();
+        let points = model.resolve_pose();
+        let frame_ms = timer.elapsed().as_secs_f64() * 1000.;
+        let diagnostics = crate::contact_profile::finish();
+        (points, diagnostics, frame_ms)
+    };
+    let count = targets.len();
+    let contact_b = *targets.last().unwrap();
+    // Two repeats for drift, a small orthogonal gesture, and commanded retreat.
+    for b in [
+        contact_b,
+        contact_b,
+        contact_b + 0.10 * Vec3::X,
+        contact_b,
+        contact_b + 0.75 * Vec3::Z,
+        contact_b + 2. * Vec3::Z,
+        contact_b + 4. * Vec3::Z,
+        targets[0],
+    ] {
+        targets.push(b);
+    }
+    let axes = ForearmStop::new(&scout, marks).unwrap().axes_for_audit();
+    let metric = Measurement::new(&scout, axes[2], scout.arms[1].unwrap());
+    let ids = scout.marker_contact.as_ref().unwrap().triangles[face];
+    let gap = |points: &[Vec3]| {
+        let [a, b, c] = ids.map(|id| points[id]);
+        let p = probe.position(points);
+        let surface = a * blend[0] + b * blend[1] + c * blend[2];
+        (p - surface).dot((b - a).cross(c - a).normalize()) * units
+    };
+    let mut rows = Vec::new();
+    fs::write(output.join("fixture.json"), serde_json::to_vec_pretty(&json!({
+        "shoulder_xyz_deg":shoulder.to_array(),"forearm_xyz_deg":contact_b.to_array(), "wrist_xyz_deg":hand_angles.to_array(),
+        "forearm_vertex_ids":probe.ids,"forearm_barycentric":probe.blend,"support_vertex_ids":ids,
+        "support_barycentric":blend,"frame":count-1,"mm_per_unit":units,
+        "faces": scout.surface.body_faces,
+    })).unwrap()).unwrap();
+    let mut geometry = BufWriter::new(fs::File::create(output.join("gap-mesh.f32")).unwrap());
+    for setting in [None, Some(0.1), Some(0.5)] {
+        let (_, mut model) = shoulder_fold_validation::model(&input, &tagged);
+        active.components.predictive_gap_mm = setting;
+        model.apply_anatomy_configuration(&active, marks);
+        let start = count.saturating_sub(12);
+        for &target in &targets[..start] {
+            trial(&mut model, target, hand_angles);
+        }
+        let mut frames = Vec::with_capacity(targets.len() - start);
+        for (i, &target) in targets.iter().enumerate().skip(start) {
+            let capture = i + 2 >= count;
+            let (points, trace, frame_ms) = pass(&mut model, target, capture);
+            let contact = model.marker_contact.as_ref().unwrap();
+            let witness = contact.prediction_witness.is_some();
+            let mut row = json!({
+                "step":i, "z_deg":target.z, "x_deg":target.x,
+                "predict_ms":contact.prediction_ms,"fallback_ms":contact.last.ms,"frame_ms":frame_ms,
+                "has_prediction":witness, "wrist_mm": (wrist(&model)*units).to_array(),
+            });
+            if capture {
+                let after = &trace.snapshots["after_bones"];
+                row["command_gap_mm"] = json!(gap(&trace.snapshots["stock_bones"]));
+                row["bone_gap_mm"] = json!(gap(after));
+                row["final_gap_mm"] = json!(gap(&points));
+                if i == count - 1 {
+                    row["bone_penetration_mm"] = json!(metric.depth(after, units, true));
+                    row["final_penetration_mm"] = json!(metric.depth(&points, units, true));
+                    for vertices in [after.as_slice(), points.as_slice()] {
+                        let data: Vec<_> = vertices.iter().map(|p| p.to_array()).collect();
+                        geometry.write_all(bytemuck::cast_slice(&data)).unwrap();
+                    }
+                }
+            }
+            frames.push(row);
+        }
+        eprintln!("{setting:?} at capture: {}", frames[count - 1 - start]);
+        rows.push(json!({"setting_mm":setting,"prefix_steps":start,"frames":frames}));
+    }
+    geometry.flush().unwrap();
+    fs::write(
+        output.join("predictive-gap.json"),
+        serde_json::to_vec_pretty(&rows).unwrap(),
+    )
+    .unwrap();
+    let capture = rows[0]["frames"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .position(|frame| frame["step"].as_u64() == Some((count - 1) as u64))
+        .unwrap();
+    let gap_at =
+        |config: usize, i: usize| rows[config]["frames"][i]["bone_gap_mm"].as_f64().unwrap();
+    let tangent = capture + 3;
+    assert!(
+        gap_at(0, tangent) < 0.05,
+        "fixture did not reach near contact"
+    );
+    for (config, target) in [(1, 0.1), (2, 0.5)] {
+        assert!((gap_at(config, tangent) - target).abs() < 0.07);
+        let frame = rows[config]["frames"].as_array().unwrap();
+        assert_eq!(frame[capture]["wrist_mm"], frame[capture + 2]["wrist_mm"]);
+        assert_eq!(
+            frame.last().unwrap()["wrist_mm"],
+            rows[0]["frames"].as_array().unwrap().last().unwrap()["wrist_mm"]
+        );
+    }
+}

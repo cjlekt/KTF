@@ -96,6 +96,7 @@ impl Editor {
                 contact: true,
                 forearm_stop: false,
                 marker_contact: false,
+                predictive_gap_mm: None,
                 contact_search_hint: false,
                 folds: m.skin.is_some(),
                 preserve_volume: m.rig.preserve_volume,
@@ -786,6 +787,21 @@ impl Editor {
                 ui.weak("Добавьте опорные точки на треугольную сетку модели.");
             }
         }
+        if c.marker_contact && stop_supported {
+            let mut enabled = c.predictive_gap_mm.is_some();
+            if ui.checkbox(&mut enabled, "Предиктивный контакт (эксп.)").changed() {
+                c.predictive_gap_mm = enabled.then_some(0.1);
+            }
+            if let Some(gap) = &mut c.predictive_gap_mm {
+                ui.add(
+                    egui::Slider::new(gap, 0.1..=0.5)
+                        .step_by(0.1)
+                        .fixed_decimals(1)
+                        .text("Контактный зазор, мм"),
+                )
+                .on_hover_text("Минимальный целевой зазор при движении к поверхности опоры.");
+            }
+        }
         let search_supported = c.contact && !crate::ipc_contact::enabled();
         ui.add_enabled(
             search_supported,
@@ -1013,6 +1029,9 @@ impl Model {
             components.contact && components.marker_contact && !crate::ipc_contact::enabled()
                 && components.functional_strength.unwrap_or(0.0) == 0.0,
         );
+        if let Some(contact) = &mut self.marker_contact {
+            contact.set_predictive_gap(components.predictive_gap_mm);
+        }
         self.configure_contact_search(
             points,
             components.contact && components.contact_search_hint && !crate::ipc_contact::enabled(),
